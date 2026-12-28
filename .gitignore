@@ -25,3 +25,6 @@ dist-ssr
 
 src-tauri/target/
 NovaCraft-Release/
+
+# Impostazioni locali di Claude
+.claude/

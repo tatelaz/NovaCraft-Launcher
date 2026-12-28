@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; font-src 'self'; style-src 'unsafe-inline'; script-src 'self'">
+  <meta property="og:title" content="Sei invitato su un server di Minecraft">
+  <meta property="og:description" content="Apri il link dal computer: NovaCraft prepara tutto e ti porta dentro.">
+  <meta property="og:image" content="https://tatelaz.github.io/NovaCraft-Launcher/isole/plains.webp">
+  <title>NovaCraft</title>
+  <link rel="icon" href="isole/plains.webp">
+  <style>
+    @font-face { font-family: Titoli; src: url(titoli.woff2) format('woff2'); font-display: swap; }
+    @font-face { font-family: Testi; src: url(testi.woff2) format('woff2'); font-weight: 300 900; font-display: swap; }
+    :root { --hue: 142; --go: oklch(0.8 0.16 var(--hue)); --go-top: oklch(0.88 0.13 var(--hue)); --go-edge: oklch(0.55 0.13 var(--hue)); --go-ink: oklch(0.22 0.06 var(--hue)); }
+    * { box-sizing: border-box; margin: 0; }
+    [hidden] { display: none !important; }
+    body { min-height: 100vh; display: grid; place-items: center; padding: 28px 20px; font: 400 17px/1.5 Testi, system-ui, sans-serif; color: #f2f5ff; background: linear-gradient(#070d2b, #1a2c6b 62%, #3b5fa6) fixed; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 40px; width: min(1040px, 100%); }
+    h1 { font: 400 clamp(56px, 9vw, 104px)/0.8 Titoli, sans-serif; margin: 14px 0 18px; overflow-wrap: anywhere; text-wrap: balance; }
+    .who { font-size: 20px; font-weight: 500; }
+    .meta { font-weight: 500; margin-bottom: 28px; }
+    .go { display: inline-block; padding: 14px 38px 18px; font: 400 46px/1 Titoli, sans-serif; color: var(--go-ink); background: var(--go); text-decoration: none; border: 0; cursor: pointer; border-radius: 4px; corner-shape: notch; box-shadow: 0 8px 0 var(--go-edge), inset 0 4px 0 var(--go-top); }
+    .go:hover { background: var(--go-top); }
+    .go:active { transform: translateY(5px); box-shadow: 0 3px 0 var(--go-edge), inset 0 4px 0 var(--go-top); }
+    .go:focus-visible, a:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+    .box { margin-top: 34px; padding: 18px 20px; max-width: 460px; background: #14204f; border-radius: 4px; corner-shape: notch; box-shadow: 0 6px 0 #0a1130; }
+    .box b { font-weight: 600; }
+    .box a { color: var(--go-top); font-weight: 600; text-underline-offset: 3px; }
+    .box ol { padding-left: 20px; margin-top: 8px; }
+    .isle { width: 100%; height: auto; animation: float 6s ease-in-out infinite; }
+    @keyframes float { 50% { transform: translateY(-12px); } }
+    @media (prefers-reduced-motion: reduce) { .isle { animation: none; } }
+    @media (max-width: 760px) { main { grid-template-columns: 1fr; gap: 10px; text-align: center; } .isle { order: -1; max-width: 340px; margin: 0 auto; } .box { margin-inline: auto; text-align: left; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div>
+      <p class="who" id="who" hidden></p>
+      <h1 id="name">NovaCraft</h1>
+      <p class="meta" id="meta">Un launcher per Minecraft in cui ogni profilo è un’isola.</p>
+      <a class="go" id="go" hidden>Entra</a>
+      <div class="box" id="phone" hidden><b>Apri questo link dal computer.</b><br>Minecraft Java gira lì: mandati il messaggio e aprilo da Windows.</div>
+      <div class="box" id="get">
+        <b id="why">Scaricalo gratis</b>
+        <ol id="steps">
+          <li><a href="https://github.com/tatelaz/NovaCraft-Launcher/releases/latest/download/NovaCraft-Launcher-Setup.exe">Scarica NovaCraft</a> (Windows, pochi MB) e installalo.</li>
+          <li id="again" hidden>Torna su questa pagina e premi Entra: al resto pensa lui.</li>
+        </ol>
+      </div>
+    </div>
+    <img class="isle" id="isle" src="isole/plains.webp" alt="" width="640" height="560">
+  </main>
+  <script src="invito.js"></script>
+</body>
+</html>

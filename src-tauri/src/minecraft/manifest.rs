@@ -1,66 +1,71 @@
+//! L'elenco delle versioni di Minecraft pubblicato da Mojang.
+
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::downloader::http_client;
+use super::downloader::{self, http_client};
 use crate::utils;
 
-/// A single version entry from Mojang's version manifest.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct VersionEntry {
     pub id: String,
-    // Mojang's JSON calls this field "type" (a reserved word in Rust), so we
-    // only rename on *deserialize*. On serialize to the frontend we keep
-    // "version_type", which is what app.js expects.
-    #[serde(rename(deserialize = "type"))]
-    pub version_type: String,
+    #[serde(rename = "type")]
+    pub kind: String,
     pub url: String,
     pub sha1: Option<String>,
+    #[serde(rename = "releaseTime", default)]
+    pub time: String,
 }
 
-/// The top-level structure of Mojang's version_manifest_v2.json.
 #[derive(Deserialize)]
 struct VersionManifest {
     versions: Vec<VersionEntry>,
 }
 
-const VERSION_MANIFEST_URL: &str =
-    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-
-/// Local copy of the last manifest we managed to download.
-fn cache_path() -> PathBuf {
-    utils::get_novacraft_dir()
-        .join("versions")
-        .join("version_manifest_v2.json")
+/// Una riga dell'elenco versioni mostrato dal launcher.
+#[derive(Serialize)]
+pub struct VersionInfo {
+    pub id: String,
+    /// "release", "snapshot", "old_beta" o "old_alpha".
+    pub kind: String,
+    pub time: String,
+    pub installed: bool,
 }
 
-/// Fetch the version list from Mojang.
-///
-/// Without internet it falls back to the last saved copy, and if there is none,
-/// to the versions already installed on disk — so you can always play offline.
-pub async fn fetch_version_manifest() -> Result<Vec<VersionEntry>, String> {
+const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+fn cache_path() -> PathBuf {
+    utils::get_novacraft_dir().join("versions").join("version_manifest_v2.json")
+}
+
+fn cached() -> Option<Vec<VersionEntry>> {
+    let text = std::fs::read_to_string(cache_path()).ok()?;
+    serde_json::from_str::<VersionManifest>(&text).ok().map(|m| m.versions)
+}
+
+/// L'elenco delle versioni. Con `refresh` lo chiede a Mojang; altrimenti usa
+/// subito la copia salvata, così il launcher si apre all'istante. Senza internet
+/// si ripiega sulla copia, e se non c'è nemmeno quella sulle versioni installate.
+pub async fn fetch(refresh: bool) -> Result<Vec<VersionEntry>, String> {
+    if !refresh {
+        if let Some(list) = cached() {
+            return Ok(list);
+        }
+    }
     match fetch_online().await {
         Ok(text) => {
-            let manifest: VersionManifest = serde_json::from_str(&text)
-                .map_err(|e| format!("Lista versioni di Mojang non valida: {}", e))?;
-            let path = cache_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&path, &text);
+            let manifest: VersionManifest =
+                serde_json::from_str(&text).map_err(|e| format!("Lista versioni di Mojang non valida: {}", e))?;
+            let _ = downloader::write_atomic(&cache_path(), text.as_bytes());
             Ok(manifest.versions)
         }
         Err(online_err) => {
-            eprintln!("[NovaCraft] Manifest offline: {}", online_err);
-            if let Ok(text) = std::fs::read_to_string(cache_path()) {
-                if let Ok(manifest) = serde_json::from_str::<VersionManifest>(&text) {
-                    return Ok(manifest.versions);
-                }
-            }
-            let local = installed_vanilla_entries();
-            if local.is_empty() {
+            let list = cached().unwrap_or_else(installed_entries);
+            if list.is_empty() {
                 Err(online_err)
             } else {
-                Ok(local)
+                Ok(list)
             }
         }
     }
@@ -68,7 +73,7 @@ pub async fn fetch_version_manifest() -> Result<Vec<VersionEntry>, String> {
 
 async fn fetch_online() -> Result<String, String> {
     let response = http_client()
-        .get(VERSION_MANIFEST_URL)
+        .get(MANIFEST_URL)
         .send()
         .await
         .map_err(|e| format!("Impossibile scaricare la lista versioni: {}", e))?;
@@ -81,49 +86,62 @@ async fn fetch_online() -> Result<String, String> {
         .map_err(|e| format!("Impossibile leggere la lista versioni: {}", e))
 }
 
-/// Build version entries from what is already installed (used when fully offline).
-fn installed_vanilla_entries() -> Vec<VersionEntry> {
-    #[derive(Deserialize)]
-    struct LocalJson {
-        id: String,
-        #[serde(rename = "type")]
-        version_type: Option<String>,
-        #[serde(rename = "inheritsFrom")]
-        inherits_from: Option<String>,
-        #[serde(rename = "releaseTime")]
-        release_time: Option<String>,
-    }
-
-    let mut found: Vec<(String, VersionEntry)> = Vec::new();
-    let versions_dir = utils::get_novacraft_dir().join("versions");
-    if let Ok(entries) = std::fs::read_dir(&versions_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let dir = entry.path();
-            if !dir.join(format!("{}.jar", name)).exists() {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.json", name))) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<LocalJson>(&text) else {
-                continue;
-            };
-            if json.inherits_from.is_some() {
-                continue; // Fabric profiles are not "versions" in the list
-            }
-            found.push((
-                json.release_time.unwrap_or_default(),
-                VersionEntry {
-                    id: json.id,
-                    version_type: json.version_type.unwrap_or_else(|| "release".to_string()),
-                    url: String::new(),
-                    sha1: None,
-                },
-            ));
+/// Trova una versione, chiedendo a Mojang se la copia salvata è troppo vecchia per conoscerla.
+pub async fn find(id: &str) -> Result<VersionEntry, String> {
+    for refresh in [false, true] {
+        if let Some(entry) = fetch(refresh).await?.into_iter().find(|v| v.id == id && !v.url.is_empty()) {
+            return Ok(entry);
         }
     }
-    // Newest first, like Mojang's manifest.
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().map(|(_, v)| v).collect()
+    Err(format!("La versione {} non esiste nella lista di Mojang", id))
+}
+
+pub async fn list(refresh: bool) -> Result<Vec<VersionInfo>, String> {
+    let entries = fetch(refresh).await?;
+    let installed: HashSet<String> = installed_ids().into_iter().collect();
+    Ok(entries
+        .into_iter()
+        .map(|v| VersionInfo {
+            installed: installed.contains(&v.id),
+            id: v.id,
+            kind: v.kind,
+            time: v.time,
+        })
+        .collect())
+}
+
+/// Le versioni già scaricate (quelle col file del gioco).
+pub fn installed_ids() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(utils::get_novacraft_dir().join("versions")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            let dir = utils::get_novacraft_dir().join("versions").join(name);
+            dir.join(format!("{}.jar", name)).exists() && dir.join(format!("{}.json", name)).exists()
+        })
+        .collect()
+}
+
+/// Senza internet e senza copia dell'elenco: ricostruiscilo da ciò che è installato.
+fn installed_entries() -> Vec<VersionEntry> {
+    let versions_dir = utils::get_novacraft_dir().join("versions");
+    let mut found: Vec<VersionEntry> = installed_ids()
+        .into_iter()
+        .filter_map(|id| {
+            let text = std::fs::read_to_string(versions_dir.join(&id).join(format!("{}.json", id))).ok()?;
+            let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some(VersionEntry {
+                kind: json["type"].as_str().unwrap_or("release").to_string(),
+                time: json["releaseTime"].as_str().unwrap_or_default().to_string(),
+                url: String::new(),
+                sha1: None,
+                id,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| b.time.cmp(&a.time));
+    found
 }

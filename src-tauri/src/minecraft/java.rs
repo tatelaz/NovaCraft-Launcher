@@ -1,43 +1,28 @@
-use futures_util::StreamExt;
+//! Il Java giusto per ogni versione di Minecraft, scaricato da solo se manca.
+
 use serde::Serialize;
-use std::io::Cursor;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use tauri::Emitter;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use super::downloader::{http_client, DownloadProgress};
+use super::downloader::{self, http_client, TempFile, Tracker};
 use super::launch::VersionJson;
 use crate::utils;
 
-/// The Java major version a given Minecraft version requires.
-/// Mojang declares it in the version JSON; very old versions omit it and need Java 8.
+/// La versione di Java che serve (Mojang la dichiara; le più vecchie vogliono la 8).
 pub fn required_major(version_json: &VersionJson) -> u32 {
-    if let Some(m) = version_json.java_version.as_ref().and_then(|j| j.major_version) {
-        return m;
-    }
-
-    // If this version inherits from another (e.g. Fabric), check parent JSON
-    if let Some(parent_id) = &version_json.inherits_from {
-        let parent_json_path = utils::get_novacraft_dir()
-            .join("versions")
-            .join(parent_id)
-            .join(format!("{}.json", parent_id));
-        if let Ok(data) = std::fs::read_to_string(&parent_json_path) {
-            if let Ok(parent_json) = serde_json::from_str::<VersionJson>(&data) {
-                if let Some(m) = parent_json.java_version.and_then(|j| j.major_version) {
-                    return m;
-                }
-            }
-        }
-    }
-
-    8
+    version_json
+        .java_version
+        .as_ref()
+        .and_then(|j| j.major_version)
+        .unwrap_or(8)
 }
 
-/// Map a required Java major to a version actually distributed by Adoptium
-/// (Temurin ships 8, 17, 21, 25 and newer LTS/feature lines).
+/// La versione di Java davvero distribuita da Adoptium che copre quella richiesta.
 fn adoptium_version(required: u32) -> u32 {
     match required {
         0..=8 => 8,
@@ -47,8 +32,8 @@ fn adoptium_version(required: u32) -> u32 {
     }
 }
 
-/// Is a Java of version `found` good for a game that needs `required`?
-/// Old Minecraft (needs 8) must use exactly Java 8; modern versions accept newer Java.
+/// Un Java `found` va bene per un gioco che vuole `required`?
+/// I Minecraft vecchi vogliono proprio la 8; quelli moderni accettano anche i più nuovi.
 fn is_compatible(found: u32, required: u32) -> bool {
     if required <= 8 {
         found == 8
@@ -57,69 +42,102 @@ fn is_compatible(found: u32, required: u32) -> bool {
     }
 }
 
-/// Ensure a Java runtime suitable for `required` major is available and return
-/// the path to its executable. Uses (in order): a previously downloaded managed
-/// runtime, a compatible system Java, or a fresh Adoptium download.
-pub async fn ensure_java(app: &tauri::AppHandle, required: u32) -> Result<String, String> {
-    let target = adoptium_version(required);
+/// Il Java da usare, se è già sul computer: prima quelli scaricati da
+/// NovaCraft, poi quelli installati dall'utente. Con `exact` uno più nuovo non va bene.
+pub async fn find(required: u32, exact: bool) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(p) = find_managed_java(adoptium_version(required)) {
+            return Some(p);
+        }
+        let mut known = KnownJava::load();
+        let found = utils::find_java_candidates()
+            .into_iter()
+            .find(|p| {
+                known.major(p).is_some_and(|m| if exact { m == adoptium_version(required) } else { is_compatible(m, required) })
+            });
+        known.save();
+        found
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
-    // 1. Already downloaded a managed runtime for this target?
-    if let Some(p) = find_managed_java(target) {
-        return Ok(p);
+/// Il Java giusto, scaricandolo se manca.
+pub async fn ensure(required: u32, exact: bool, tracker: &Arc<Tracker>) -> Result<String, String> {
+    match find(required, exact).await {
+        Some(java) => Ok(java),
+        None => request(required, tracker).await?.install(tracker).await,
+    }
+}
+
+/// Chiedere la versione a ogni Java del PC costa: ci ricordiamo la risposta
+/// finché il file non cambia.
+struct KnownJava {
+    entries: HashMap<String, (u64, Option<u32>)>,
+    dirty: bool,
+}
+
+impl KnownJava {
+    fn path() -> PathBuf {
+        utils::cache_dir().join("java.json")
     }
 
-    // 2. Is a compatible Java already installed on the system? (check all of them,
-    //    not just the first one found)
-    let candidates = tauri::async_runtime::spawn_blocking(utils::find_java_candidates)
-        .await
-        .unwrap_or_default();
-    for sys in candidates {
-        if let Some(found) = system_java_major(&sys) {
-            if is_compatible(found, required) {
-                return Ok(sys);
+    fn load() -> KnownJava {
+        let entries = std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        KnownJava { entries, dirty: false }
+    }
+
+    fn major(&mut self, path: &str) -> Option<u32> {
+        let stamp = std::fs::metadata(path).map(|m| utils::modified_ms(&m)).unwrap_or(0);
+        if let Some((seen, major)) = self.entries.get(path) {
+            if *seen == stamp {
+                return *major;
+            }
+        }
+        let major = system_java_major(path);
+        self.entries.insert(path.to_string(), (stamp, major));
+        self.dirty = true;
+        major
+    }
+
+    fn save(&self) {
+        if self.dirty {
+            if let Ok(text) = serde_json::to_string(&self.entries) {
+                let _ = downloader::write_atomic(&Self::path(), text.as_bytes());
             }
         }
     }
-
-    // 3. Download it from Adoptium.
-    download_java(app, target).await
 }
 
-/// What the Settings page shows about Java.
+/// Quello che le Impostazioni mostrano su Java.
 #[derive(Serialize)]
 pub struct JavaStatus {
-    /// First Java found on the system: (path, major version).
-    pub system_path: Option<String>,
-    pub system_major: Option<u32>,
-    /// Java versions NovaCraft already downloaded (e.g. [8, 21]).
+    /// Versioni già scaricate da NovaCraft, es. [8, 21].
     pub managed: Vec<u32>,
+    /// Versioni trovate sul computer.
+    pub system: Vec<u32>,
 }
 
 pub fn java_status() -> JavaStatus {
-    let mut system_path = None;
-    let mut system_major = None;
-    for candidate in utils::find_java_candidates() {
-        if let Some(major) = system_java_major(&candidate) {
-            system_path = Some(candidate);
-            system_major = Some(major);
-            break;
-        }
-    }
+    let mut known = KnownJava::load();
+    let mut system: Vec<u32> = utils::find_java_candidates().iter().filter_map(|p| known.major(p)).collect();
+    known.save();
+    system.sort_unstable();
+    system.dedup();
 
-    let mut managed = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(utils::get_novacraft_dir().join("runtimes")) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(n) = name.strip_prefix("java-").and_then(|v| v.parse::<u32>().ok()) {
-                if find_java_binary(&entry.path()).is_some() {
-                    managed.push(n);
-                }
-            }
-        }
-    }
+    let mut managed: Vec<u32> = std::fs::read_dir(utils::get_novacraft_dir().join("runtimes"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| find_java_binary(&e.path()).is_some())
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix("java-")?.parse().ok())
+        .collect();
     managed.sort_unstable();
-
-    JavaStatus { system_path, system_major, managed }
+    JavaStatus { managed, system }
 }
 
 fn managed_dir(target: u32) -> PathBuf {
@@ -128,7 +146,7 @@ fn managed_dir(target: u32) -> PathBuf {
         .join(format!("java-{}", target))
 }
 
-/// Look for the Java executable inside a previously downloaded managed runtime.
+/// Cerca l'eseguibile in un Java già scaricato da NovaCraft.
 fn find_managed_java(target: u32) -> Option<String> {
     let runtime_dir = managed_dir(target);
     if !runtime_dir.exists() {
@@ -137,8 +155,8 @@ fn find_managed_java(target: u32) -> Option<String> {
     find_java_binary(&runtime_dir)
 }
 
-/// Recursively search a directory tree for the Java executable
-/// (`bin/javaw.exe` on Windows, `bin/java` elsewhere).
+/// Cerca l'eseguibile di Java in una cartella e nelle sue sottocartelle
+/// (`bin/javaw.exe` su Windows, `bin/java` altrove).
 fn find_java_binary(dir: &Path) -> Option<String> {
     let wanted = if cfg!(windows) { "javaw.exe" } else { "java" };
     let entries = std::fs::read_dir(dir).ok()?;
@@ -156,9 +174,9 @@ fn find_java_binary(dir: &Path) -> Option<String> {
     sub_dirs.iter().find_map(|d| find_java_binary(d))
 }
 
-/// Run `java -version` and parse the major version number.
+/// Esegue `java -version` e ne ricava il numero di versione.
 fn system_java_major(java_path: &str) -> Option<u32> {
-    // Use java.exe (not javaw) on Windows so `-version` prints to stderr we can read.
+    // Su Windows java.exe (non javaw) scrive la versione dove possiamo leggerla.
     let java_exe = if cfg!(windows) {
         java_path.replace("javaw.exe", "java.exe")
     } else {
@@ -168,15 +186,14 @@ fn system_java_major(java_path: &str) -> Option<u32> {
     let mut cmd = std::process::Command::new(&java_exe);
     cmd.arg("-version");
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW — no console flash
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: nessuna finestra nera che lampeggia
 
     let output = cmd.output().ok()?;
     let text = String::from_utf8_lossy(&output.stderr);
     parse_java_major(&text)
 }
 
-/// Parse a Java major version out of a `-version` banner
-/// (handles both `"1.8.0_401"` -> 8 and `"21.0.10"` -> 21).
+/// Ricava la versione dal testo di `-version`: `"1.8.0_401"` -> 8, `"21.0.10"` -> 21.
 fn parse_java_major(text: &str) -> Option<u32> {
     let start = text.find('"')?;
     let rest = &text[start + 1..];
@@ -192,7 +209,7 @@ fn parse_java_major(text: &str) -> Option<u32> {
     }
 }
 
-/// Operating system and CPU names as Adoptium's API expects them.
+/// Sistema e processore, coi nomi che usa Adoptium.
 fn adoptium_platform() -> (&'static str, &'static str) {
     let os = if cfg!(target_os = "windows") {
         "windows"
@@ -205,114 +222,100 @@ fn adoptium_platform() -> (&'static str, &'static str) {
     (os, arch)
 }
 
-/// Download an Adoptium (Temurin) JRE for the given major version, extract it,
-/// and return the path to its executable. Emits "Java" progress events.
-async fn download_java(app: &tauri::AppHandle, target: u32) -> Result<String, String> {
-    let client = http_client();
-    let (os, arch) = adoptium_platform();
+/// Un Java in arrivo: la richiesta è già partita, quindi sappiamo quanto pesa
+/// e la barra di avanzamento può tenerne conto da subito.
+pub struct JavaDownload {
+    target: u32,
+    response: reqwest::Response,
+}
 
-    // Try the JRE first, then the JDK. On Apple Silicon old Java (8) only exists
-    // for Intel: fall back to the x64 build, which runs through Rosetta.
-    let mut attempts: Vec<(&str, &str)> = vec![(arch, "jre"), (arch, "jdk")];
+/// Chiede ad Adoptium il Java giusto (prima la versione ridotta, poi quella completa).
+pub async fn request(required: u32, tracker: &Tracker) -> Result<JavaDownload, String> {
+    let target = adoptium_version(required);
+    let (os, arch) = adoptium_platform();
+    let mut attempts = vec![(arch, "jre"), (arch, "jdk")];
+    // Sui Mac con Apple Silicon il vecchio Java 8 esiste solo per Intel (gira con Rosetta).
     if arch == "aarch64" && os == "mac" {
-        attempts.push(("x64", "jre"));
-        attempts.push(("x64", "jdk"));
+        attempts.extend([("x64", "jre"), ("x64", "jdk")]);
     }
 
-    let mut resp = None;
     let mut last_status = String::new();
-    for (a, image) in attempts {
+    for (arch, image) in attempts {
         let url = format!(
             "https://api.adoptium.net/v3/binary/latest/{}/ga/{}/{}/{}/hotspot/normal/eclipse",
-            target, os, a, image
+            target, os, arch, image
         );
-        let r = client
+        let response = http_client()
             .get(&url)
             .send()
             .await
-            .map_err(|e| format!("Impossibile scaricare Java {}: {}", target, e))?;
-        if r.status().is_success() {
-            resp = Some(r);
-            break;
+            .map_err(|e| format!("Download fallito (Java {}): {}", target, e))?;
+        if response.status().is_success() {
+            tracker.expect(response.content_length().unwrap_or(0));
+            return Ok(JavaDownload { target, response });
         }
-        last_status = r.status().to_string();
+        last_status = response.status().to_string();
     }
-    let resp = resp.ok_or_else(|| {
-        format!("Nessun runtime Java {} disponibile su Adoptium (HTTP {})", target, last_status)
-    })?;
-
-    let total = resp.content_length().unwrap_or(0);
-    let mut downloaded: u64 = 0;
-    let mut last_emit: u64 = 0;
-    let mut buf: Vec<u8> = Vec::with_capacity(total as usize);
-    let mut stream = resp.bytes_stream();
-
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download di Java interrotto: {}", e))?;
-        buf.extend_from_slice(&chunk);
-        downloaded += chunk.len() as u64;
-
-        // Emit progress at most ~every 1 MB to avoid flooding the UI.
-        if downloaded - last_emit >= 1_000_000 || (total > 0 && downloaded >= total) {
-            last_emit = downloaded;
-            let percentage = if total > 0 {
-                (downloaded as f32 / total as f32) * 100.0
-            } else {
-                0.0
-            };
-            let _ = app.emit(
-                "download-progress",
-                DownloadProgress {
-                    file_name: format!("Java {}", target),
-                    downloaded,
-                    total: total.max(1),
-                    percentage,
-                    stage: "Java".to_string(),
-                },
-            );
-        }
-    }
-
-    // Extract into a temporary folder and only then move it into place, so an
-    // interrupted extraction never leaves a broken Java behind.
-    let final_dir = managed_dir(target);
-    let tmp_dir = final_dir.with_file_name(format!("java-{}.tmp", target));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("Impossibile creare la cartella di Java: {}", e))?;
-
-    let extract_result = tauri::async_runtime::spawn_blocking({
-        let tmp_dir = tmp_dir.clone();
-        move || extract_archive(buf, &tmp_dir)
-    })
-    .await
-    .map_err(|e| format!("Errore nell'estrazione di Java: {}", e))?;
-    if let Err(e) = extract_result {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(e);
-    }
-
-    let _ = std::fs::remove_dir_all(&final_dir);
-    std::fs::rename(&tmp_dir, &final_dir)
-        .map_err(|e| format!("Impossibile installare Java: {}", e))?;
-
-    find_managed_java(target)
-        .ok_or_else(|| "Eseguibile di Java non trovato dopo l'estrazione".to_string())
+    Err(format!("Nessun Java {} disponibile su Adoptium (HTTP {})", target, last_status))
 }
 
-/// Adoptium ships .zip on Windows and .tar.gz on macOS/Linux: handle both.
-fn extract_archive(data: Vec<u8>, dest: &Path) -> Result<(), String> {
-    let is_gzip = data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b;
-    if is_gzip {
-        let decoder = flate2::read::GzDecoder::new(Cursor::new(data));
-        tar::Archive::new(decoder)
+impl JavaDownload {
+    /// Scarica su disco (non in memoria: sono ~50 MB), estrae e mette al suo posto.
+    pub async fn install(mut self, tracker: &Arc<Tracker>) -> Result<String, String> {
+        let temp = TempFile::new()?;
+        let disk = |e: std::io::Error| format!("Impossibile salvare Java: {}", e);
+        let mut file = tokio::fs::File::create(&temp.0).await.map_err(disk)?;
+        while let Some(chunk) = self
+            .response
+            .chunk()
+            .await
+            .map_err(|e| format!("Download interrotto (Java): {}", e))?
+        {
+            tracker.add(chunk.len() as u64);
+            file.write_all(&chunk).await.map_err(disk)?;
+        }
+        file.flush().await.map_err(disk)?;
+        drop(file);
+
+        let target = self.target;
+        tauri::async_runtime::spawn_blocking(move || {
+            // Si estrae a parte e si sposta solo alla fine: un'interruzione non
+            // lascia mai un Java a metà.
+            let final_dir = managed_dir(target);
+            let tmp_dir = final_dir.with_file_name(format!("java-{}.tmp", target));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).map_err(disk)?;
+            if let Err(e) = extract_archive(&temp.0, &tmp_dir) {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(e);
+            }
+            let _ = std::fs::remove_dir_all(&final_dir);
+            std::fs::rename(&tmp_dir, &final_dir).map_err(disk)?;
+            find_managed_java(target).ok_or_else(|| "Java scaricato ma non utilizzabile".to_string())
+        })
+        .await
+        .map_err(|e| format!("Errore nell'estrazione di Java: {}", e))?
+    }
+}
+
+/// Adoptium distribuisce .zip per Windows e .tar.gz per Mac e Linux.
+fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::{BufReader, Read, Seek};
+    let fail = |e: &dyn std::fmt::Display| format!("Errore nell'estrazione di Java: {}", e);
+    let mut file = std::fs::File::open(archive).map_err(|e| fail(&e))?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).map_err(|e| fail(&e))?;
+    file.rewind().map_err(|e| fail(&e))?;
+    let reader = BufReader::new(file);
+    if magic == [0x1f, 0x8b] {
+        tar::Archive::new(flate2::read::GzDecoder::new(reader))
             .unpack(dest)
-            .map_err(|e| format!("Errore nell'estrazione di Java: {}", e))
+            .map_err(|e| fail(&e))
     } else {
-        zip::ZipArchive::new(Cursor::new(data))
-            .map_err(|e| format!("Archivio Java non valido: {}", e))?
+        zip::ZipArchive::new(reader)
+            .map_err(|e| fail(&e))?
             .extract(dest)
-            .map_err(|e| format!("Errore nell'estrazione di Java: {}", e))
+            .map_err(|e| fail(&e))
     }
 }
 

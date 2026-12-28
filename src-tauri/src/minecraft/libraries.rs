@@ -24,6 +24,7 @@ pub struct LibraryArtifact {
     pub path: String,
     pub sha1: String,
     pub url: String,
+    pub size: Option<u64>,
 }
 
 /// A rule that determines whether a library (or a launch argument) applies.
@@ -40,6 +41,14 @@ pub struct Rule {
 pub struct OsRule {
     pub name: Option<String>,
     pub arch: Option<String>,
+    /// Versione del sistema: Mojang la usa per dare opzioni diverse ai vecchi Windows.
+    #[serde(rename = "versionRange")]
+    pub version_range: Option<VersionRange>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct VersionRange {
+    pub max: Option<String>,
 }
 
 /// Get the current OS name in Mojang's format.
@@ -64,7 +73,7 @@ fn arch_matches(arch: &str) -> bool {
     }
 }
 
-fn rule_matches(rule: &Rule) -> bool {
+fn rule_matches(rule: &Rule, features: &[&str]) -> bool {
     if let Some(os_rule) = &rule.os {
         if let Some(name) = &os_rule.name {
             if name != current_os_name() {
@@ -76,11 +85,16 @@ fn rule_matches(rule: &Rule) -> bool {
                 return false;
             }
         }
+        // Il launcher stesso gira solo su sistemi recenti: le regole "fino alla
+        // versione X" (Windows 10 delle origini) non ci riguardano mai.
+        if os_rule.version_range.as_ref().is_some_and(|r| r.max.is_some()) {
+            return false;
+        }
     }
-    // NovaCraft enables none of the optional launcher features (demo mode,
-    // custom resolution, quick play): a rule asking for one doesn't match.
-    if let Some(features) = &rule.features {
-        if features.values().any(|wanted| *wanted) {
+    // Funzioni facoltative (demo, finestra su misura, "entra subito nel mondo"):
+    // la regola vale solo se le vuole esattamente come sono adesso.
+    if let Some(wanted) = &rule.features {
+        if wanted.iter().any(|(name, on)| features.contains(&name.as_str()) != *on) {
             return false;
         }
     }
@@ -89,13 +103,13 @@ fn rule_matches(rule: &Rule) -> bool {
 
 /// Evaluate a list of rules. Rules are processed in order and the last
 /// matching one wins; an empty list means "always allowed".
-pub fn rules_allow(rules: &[Rule]) -> bool {
+pub fn rules_allow(rules: &[Rule], features: &[&str]) -> bool {
     if rules.is_empty() {
         return true;
     }
     let mut allowed = false;
     for rule in rules {
-        if rule_matches(rule) {
+        if rule_matches(rule, features) {
             allowed = rule.action == "allow";
         }
     }
@@ -106,7 +120,7 @@ pub fn rules_allow(rules: &[Rule]) -> bool {
 /// If there are no rules, the library is always included.
 pub fn is_library_allowed(rules: &Option<Vec<Rule>>) -> bool {
     match rules {
-        Some(r) => rules_allow(r),
+        Some(r) => rules_allow(r, &[]),
         None => true,
     }
 }
@@ -222,29 +236,36 @@ mod tests {
 
     #[test]
     fn rules_os_and_features() {
-        assert!(rules_allow(&[]));
+        assert!(rules_allow(&[], &[]));
         let other_os = if cfg!(windows) { "osx" } else { "windows" };
         assert!(!rules_allow(&rule(&format!(
             r#"[{{"action":"allow","os":{{"name":"{}"}}}}]"#,
             other_os
-        ))));
+        )), &[]));
         assert!(rules_allow(&rule(&format!(
             r#"[{{"action":"allow","os":{{"name":"{}"}}}}]"#,
             current_os_name()
-        ))));
+        )), &[]));
         // "allow everything except osx"
         let r = rule(r#"[{"action":"allow"},{"action":"disallow","os":{"name":"osx"}}]"#);
-        assert_eq!(rules_allow(&r), current_os_name() != "osx");
-        // Demo mode / custom resolution are never enabled
-        assert!(!rules_allow(&rule(r#"[{"action":"allow","features":{"is_demo_user":true}}]"#)));
-        assert!(!rules_allow(&rule(
-            r#"[{"action":"allow","features":{"has_custom_resolution":true}}]"#
-        )));
+        assert_eq!(rules_allow(&r, &[]), current_os_name() != "osx");
+        let demo = rule(r#"[{"action":"allow","features":{"is_demo_user":true}}]"#);
+        assert!(!rules_allow(&demo, &[]));
+        let quick = rule(r#"[{"action":"allow","features":{"is_quick_play_singleplayer":true}}]"#);
+        assert!(!rules_allow(&quick, &[]));
+        assert!(rules_allow(&quick, &["is_quick_play_singleplayer"]));
+        assert!(!rules_allow(&demo, &["is_quick_play_singleplayer"]));
+        // Opzioni riservate ai Windows vecchi: mai insieme a quelle nuove
+        let os = current_os_name();
+        let old = rule(&format!(r#"[{{"action":"allow","os":{{"name":"{os}","versionRange":{{"max":"10.0.17134"}}}}}}]"#));
+        let new = rule(&format!(r#"[{{"action":"allow","os":{{"name":"{os}","versionRange":{{"min":"10.0.17134"}}}}}}]"#));
+        assert!(!rules_allow(&old, &[]));
+        assert!(rules_allow(&new, &[]));
     }
 
     #[test]
     fn rules_arch() {
         let r = rule(r#"[{"action":"allow","os":{"arch":"x86"}}]"#);
-        assert_eq!(rules_allow(&r), cfg!(target_arch = "x86"));
+        assert_eq!(rules_allow(&r, &[]), cfg!(target_arch = "x86"));
     }
 }

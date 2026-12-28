@@ -1,0 +1,658 @@
+//! Il server acceso: avvio, giocatori, comandi, spegnimento e copie.
+//!
+//! Uno alla volta: due server insieme lascerebbero senza memoria il gioco.
+
+use serde::Serialize;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
+
+use super::link::Net;
+use super::store::{Server, ServerStore};
+use super::wire::{Card, Need};
+use super::{setup, software};
+use crate::minecraft::downloader::{Progress, Reporter, Tracker};
+use crate::minecraft::session::{decode, explain, lock, LogBuffer, LogPage, Session, CANCELLED};
+use crate::minecraft::{content, modrinth};
+use crate::store::now_ms;
+use crate::utils;
+
+/// Senza nessuno dentro per tutto questo tempo, si spegne.
+const EMPTY_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// Quanto aspettare che il server salvi e si chiuda, prima di forzarlo.
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Knock {
+    pub key: String,
+    pub name: String,
+}
+
+/// Cosa sta succedendo, come lo vede la pagina.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Live {
+    /// "off", "preparing", "starting", "on" o "stopping".
+    pub status: &'static str,
+    pub id: String,
+    pub since: u64,
+    pub players: Vec<String>,
+    /// Chi sta aspettando il permesso di entrare.
+    pub knocks: Vec<Knock>,
+    /// Il collegamento con gli amici: "", "opening", "ready" o "error".
+    pub link: &'static str,
+    /// Quando ha rallentato l'ultima volta.
+    pub lag: u64,
+    /// Terreno già preparato, da 0 a 100; -1 = non lo sta facendo.
+    pub pregen: i8,
+    /// Cose non gravi da dire (un'aggiunta che non esiste per quella versione…).
+    pub problems: Vec<String>,
+    /// Perché si è spento da solo, se è andata male.
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub port: u16,
+}
+
+pub struct Servers {
+    store: Mutex<ServerStore>,
+    live: Mutex<Live>,
+    log: Mutex<LogBuffer>,
+    progress: Arc<Mutex<Progress>>,
+    cancel: tokio::sync::Notify,
+    stdin: Mutex<Option<ChildStdin>>,
+    child: Mutex<Option<Child>>,
+    /// Lo sta spegnendo una persona (o noi): non è un errore.
+    stopping: AtomicBool,
+    /// Le mod che servono a chi entra.
+    needs: Mutex<Vec<Need>>,
+    pub net: Net,
+}
+
+impl Servers {
+    pub fn new() -> Servers {
+        Servers {
+            store: Mutex::new(ServerStore::load()),
+            live: Mutex::new(Live { status: "off", pregen: -1, ..Live::default() }),
+            log: Mutex::default(),
+            progress: Arc::default(),
+            cancel: tokio::sync::Notify::new(),
+            stdin: Mutex::default(),
+            child: Mutex::default(),
+            stopping: AtomicBool::new(false),
+            needs: Mutex::default(),
+            net: Net::default(),
+        }
+    }
+
+    pub fn store(&self) -> MutexGuard<'_, ServerStore> {
+        lock(&self.store)
+    }
+
+    pub fn server(&self, id: &str) -> Result<Server, String> {
+        self.store().get(id).cloned()
+    }
+
+    pub fn live(&self) -> Live {
+        lock(&self.live).clone()
+    }
+
+    pub fn progress(&self) -> Progress {
+        lock(&self.progress).clone()
+    }
+
+    pub fn is_off(&self) -> bool {
+        lock(&self.live).status == "off"
+    }
+
+    pub fn is_using(&self, id: &str) -> bool {
+        let l = lock(&self.live);
+        l.status != "off" && l.id == id
+    }
+
+    /// Il server acceso e pronto a far entrare, con la sua porta.
+    pub fn open(&self) -> Option<(Server, u16)> {
+        let (id, port) = {
+            let l = lock(&self.live);
+            (l.status == "on").then(|| (l.id.clone(), l.port))?
+        };
+        Some((self.server(&id).ok()?, port))
+    }
+
+    pub fn log_page(&self, since: u64) -> LogPage {
+        lock(&self.log).page(since)
+    }
+
+    fn note(&self, text: impl Into<String>) {
+        lock(&self.log).push(false, format!("[NovaCraft] {}", text.into()));
+    }
+
+    pub fn needs(&self) -> Vec<Need> {
+        lock(&self.needs).clone()
+    }
+
+    /// Cambia lo stato e lo racconta alla pagina.
+    pub fn change(&self, app: &tauri::AppHandle, edit: impl FnOnce(&mut Live)) {
+        let live = {
+            let mut l = lock(&self.live);
+            edit(&mut l);
+            l.clone()
+        };
+        let _ = app.emit("server", live);
+    }
+
+    /// Scrive un comando nella console del server.
+    pub fn command(&self, text: &str) -> Result<(), String> {
+        let clean: String = text.trim().trim_start_matches('/').chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        match lock(&self.stdin).as_mut() {
+            Some(input) => writeln!(input, "{}", clean).and_then(|_| input.flush()).map_err(|e| format!("Comando non riuscito: {}", e)),
+            None => Err("Il server è spento".to_string()),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
+    /// Il biglietto da visita per chi entra.
+    pub fn card(&self, server: &Server, host: &str) -> Card {
+        Card {
+            name: server.name.clone(),
+            host: host.to_string(),
+            biome: server.biome.clone(),
+            seed: server.seed,
+            version: server.version.clone(),
+            loader: server.software().client_loader().id().into(),
+            loader_version: server.loader_version.clone(),
+            mods: self.needs(),
+            pack: server.pack.clone(),
+            players: self.live().players,
+            max_players: server.rules.max_players,
+        }
+    }
+}
+
+/// Le mod che deve avere chi entra: quelle del server che servono anche a chi
+/// gioca, più quelle solo per chi gioca. Le aggiunte dei preset restano fuori.
+async fn find_needs(server: &Server) -> Vec<Need> {
+    if server.software().client_loader() == crate::minecraft::loader::Loader::Vanilla {
+        return Vec::new();
+    }
+    let dir = server.path();
+    let mut out = Vec::new();
+    for folder in ["mods", setup::CLIENT_MODS] {
+        let hashes = content::hashes(&dir.join(folder)).await;
+        let known = modrinth::identify(hashes.keys().cloned().collect()).await;
+        for (sha1, file) in hashes {
+            let from_preset = server.addons.iter().any(|(o, files)| o != "voice" && files.contains(&file));
+            let info = known.get(&sha1);
+            if !content::is_mod_file(&file) || from_preset || (folder == "mods" && info.is_some_and(|k| !k.client)) {
+                continue;
+            }
+            let size = std::fs::metadata(dir.join(folder).join(&file)).map(|m| m.len()).unwrap_or(0);
+            out.push(Need { url: info.map(|k| k.url.clone()), file, sha1, size });
+        }
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    out.dedup_by(|a, b| a.sha1 == b.sha1);
+    out
+}
+
+/// Accende un server: prepara tutto, lo avvia e resta a guardarlo.
+pub async fn start(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let server = servers.server(&id)?;
+    if !servers.store().eula {
+        return Err("Prima servono le regole di Minecraft per i server".to_string());
+    }
+    if server.version.is_empty() {
+        return Err("Scegli prima una versione di Minecraft per questo server".to_string());
+    }
+    {
+        let mut live = lock(&servers.live);
+        if live.status != "off" {
+            return Err("C'è già un server acceso: spegnilo prima di accenderne un altro".to_string());
+        }
+        *live = Live { status: "preparing", id: id.clone(), pregen: -1, ..Live::default() };
+    }
+    servers.change(&app, |_| {});
+    *lock(&servers.progress) = Progress { phase: "check", ..Default::default() };
+    *lock(&servers.log) = LogBuffer::default();
+
+    let tracker = Tracker::new();
+    let reporter = Reporter::start(app.clone(), "server-progress", tracker.clone(), servers.progress.clone());
+    let result = tokio::select! {
+        r = prepare(&app, server, &tracker) => r,
+        _ = servers.cancel.notified() => Err(CANCELLED.to_string()),
+    };
+    drop(reporter);
+    if let Err(e) = result {
+        servers.change(&app, |l| *l = Live { status: "off", id, pregen: -1, ..Live::default() });
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn prepare(app: &tauri::AppHandle, server: Server, tracker: &Arc<Tracker>) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let ready = software::prepare(&server, tracker).await?;
+    tracker.phase("finish");
+    let (addons, problems) = setup::sync_addons(&server).await;
+    let server = {
+        let mut store = servers.store();
+        let s = store.get_mut(&server.id)?;
+        s.addons = addons;
+        s.last_on = Some(now_ms());
+        let copy = s.clone();
+        store.save()?;
+        copy
+    };
+    *lock(&servers.needs) = find_needs(&server).await;
+
+    // Una porta libera qualsiasi: tanto da fuori non ci si arriva.
+    let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
+    let host = app.state::<Session>().store().settings.username.clone();
+    setup::write_config(&server, port, &host)?;
+    launch(app, &server, ready, port, problems)
+}
+
+fn launch(
+    app: &tauri::AppHandle,
+    server: &Server,
+    ready: software::Ready,
+    port: u16,
+    problems: Vec<String>,
+) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let mods = if server.software().has_plugins() { 0 } else { modrinth::count_enabled_mods(&server.path()) };
+    let ram_mb = match server.ram_mb {
+        0 => software::auto_ram_mb(utils::system_ram_mb(), server.software(), mods),
+        n => n,
+    };
+    servers.note(format!("Accendo {} ({} {}), {} MB di memoria", server.name, server.software().name(), server.version, ram_mb));
+    let mut cmd = Command::new(&ready.java);
+    cmd.args(software::memory_args(ram_mb))
+        .args(&ready.args)
+        .arg("nogui")
+        .current_dir(server.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Impossibile accendere il server: {}", e))?;
+    utils::die_together(&child);
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(read_log(app.clone(), out, false));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(read_log(app.clone(), err, true));
+    }
+    *lock(&servers.stdin) = child.stdin.take();
+    *lock(&servers.child) = Some(child);
+    servers.stopping.store(false, Ordering::Relaxed);
+    servers.change(app, |l| {
+        l.status = "starting";
+        l.since = now_ms();
+        l.port = port;
+        l.problems = problems;
+    });
+    let (app, server) = (app.clone(), server.clone());
+    thread::spawn(move || watch(app, server, readers));
+    Ok(())
+}
+
+// ---------- Capire cosa scrive il server ----------
+
+#[derive(Debug, PartialEq)]
+pub enum Event<'a> {
+    Ready,
+    Joined(&'a str),
+    Left(&'a str),
+    Lag,
+    Pregen(i8),
+    /// Chi ha scritto e cosa.
+    Chat(&'a str, &'a str),
+}
+
+/// Ogni programma scrive data e provenienza a modo suo, ma la frase è sempre
+/// quella. I messaggi in chat cominciano con `<nome>`, quindi non ingannano.
+pub fn understand(line: &str) -> Option<Event<'_>> {
+    let text = line.split_once("]: ").map_or(line, |(_, t)| t).trim();
+    // Da Minecraft 26.3 gli annunci del server sono scritti così.
+    let text = text.strip_prefix("System chat: ").unwrap_or(text);
+    let name = |t: &'static str| text.strip_suffix(t).filter(|n| !n.is_empty() && n.len() <= 16 && !n.contains(' '));
+    if text.starts_with("Done (") && text.contains("For help") {
+        return Some(Event::Ready);
+    }
+    if let Some((who, said)) = text.trim_start_matches("[Not Secure] ").strip_prefix('<').and_then(|t| t.split_once("> ")) {
+        return Some(Event::Chat(who, said.trim()));
+    }
+    if text.starts_with("Can't keep up!") {
+        return Some(Event::Lag);
+    }
+    if let Some(n) = name(" joined the game") {
+        return Some(Event::Joined(n));
+    }
+    if let Some(n) = name(" left the game") {
+        return Some(Event::Left(n));
+    }
+    if text.contains("[Chunky]") || line.contains("Chunky") {
+        if text.contains("Task finished") {
+            return Some(Event::Pregen(100));
+        }
+        let percent = text.split_once('(')?.1.split_once('%')?.0.replace(',', ".");
+        return percent.parse::<f32>().ok().map(|p| Event::Pregen(p.clamp(0.0, 99.0) as i8));
+    }
+    None
+}
+
+fn read_log<R: Read + Send + 'static>(app: tauri::AppHandle, stream: R, err: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let servers = app.state::<Servers>();
+        let mut reader = BufReader::new(stream);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = decode(&raw);
+            let line = line.trim_end_matches(['\r', '\n']).trim_start_matches("> ").to_string();
+            if line.trim().is_empty() || line == ">" {
+                continue;
+            }
+            if let Some(event) = understand(&line) {
+                react(&app, event);
+            }
+            lock(&servers.log).push(err, line);
+        }
+    })
+}
+
+fn react(app: &tauri::AppHandle, event: Event) {
+    let servers = app.state::<Servers>();
+    match event {
+        Event::Ready => {
+            if servers.live().status != "starting" {
+                return;
+            }
+            servers.change(app, |l| {
+                l.status = "on";
+                l.since = now_ms();
+                l.link = "opening";
+            });
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move { super::link::host(handle).await });
+            pregenerate(&servers);
+        }
+        Event::Joined(name) => {
+            let name = name.to_string();
+            servers.change(app, |l| {
+                if !l.players.contains(&name) {
+                    l.players.push(name);
+                }
+            });
+            // Il terreno si prepara quando non c'è nessuno, per non rallentare chi gioca.
+            if (0..100).contains(&servers.live().pregen) {
+                let _ = servers.command("chunky pause");
+            }
+        }
+        Event::Left(name) => {
+            servers.change(app, |l| l.players.retain(|p| p != name));
+            let live = servers.live();
+            if live.players.is_empty() && (0..100).contains(&live.pregen) {
+                let _ = servers.command("chunky continue");
+            }
+        }
+        Event::Lag => servers.change(app, |l| l.lag = now_ms()),
+        // Chi ospita sta giocando e risponde da lì a chi bussa.
+        Event::Chat(who, said) => {
+            let Some(knock) = servers.live().knocks.first().cloned() else { return };
+            let host = app.state::<Session>().store().settings.username.clone();
+            let yes = ["si", "sì", "sí", "ok"].contains(&said.to_lowercase().as_str());
+            if who == host && (yes || said.eq_ignore_ascii_case("no")) {
+                servers.net.answer(&knock.key, yes);
+            }
+        }
+        Event::Pregen(p) => {
+            servers.change(app, |l| l.pregen = if p == 100 { -1 } else { p });
+            if p == 100 {
+                let id = servers.live().id;
+                let mut store = servers.store();
+                if let Ok(s) = store.get_mut(&id) {
+                    s.pregenerated = true;
+                }
+                let _ = store.save();
+            }
+        }
+    }
+}
+
+fn pregenerate(servers: &Servers) {
+    let Ok(server) = servers.server(&servers.live().id) else { return };
+    let has_chunky = server.addons.iter().any(|(o, f)| o == "pregen" && !f.is_empty());
+    if server.options.pregen && has_chunky && !server.pregenerated {
+        for command in ["chunky quiet 5", "chunky radius 600", "chunky start"] {
+            let _ = servers.command(command);
+        }
+    }
+}
+
+/// Segue il server fino alla fine, in un thread quasi sempre addormentato.
+fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<()>>) {
+    let servers = app.state::<Servers>();
+    let started = now_ms();
+    let mut empty_since = Instant::now();
+    let mut asked_to_stop: Option<Instant> = None;
+    let mut played = false;
+
+    let code = loop {
+        thread::sleep(Duration::from_millis(400));
+        let status = match lock(&servers.child).as_mut() {
+            Some(child) => child.try_wait(),
+            None => break None,
+        };
+        match status {
+            Ok(None) => {}
+            Ok(Some(s)) => break s.code(),
+            Err(_) => break None,
+        }
+        let live = servers.live();
+        // Il registro può cambiare parole da una versione all'altra: chi sta
+        // giocando attraverso il ponte conta comunque, per non spegnergli il server.
+        let someone = !live.players.is_empty() || super::link::someone_plays();
+        if someone || live.status != "on" {
+            empty_since = Instant::now();
+            played |= someone;
+        }
+        let options = servers.server(&server.id).map(|s| s.options).unwrap_or_default();
+        // Preparare il terreno è un lavoro: finché dura, non è "vuoto".
+        if options.auto_stop && live.pregen < 0 && empty_since.elapsed() > EMPTY_LIMIT && live.status == "on" {
+            servers.note("Nessuno dentro da un quarto d'ora: mi spengo.");
+            let _ = stop(&app);
+        }
+        if live.status == "stopping" {
+            let since = *asked_to_stop.get_or_insert_with(Instant::now);
+            if since.elapsed() > STOP_LIMIT {
+                if let Some(child) = lock(&servers.child).as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        if options.backups && live.status == "on" && now_ms().saturating_sub(last_backup(&servers, &server.id).max(started)) > 24 * HOUR_MS {
+            live_backup(&servers, &server.id);
+        }
+    };
+    for r in readers {
+        let _ = r.join();
+    }
+    *lock(&servers.stdin) = None;
+    *lock(&servers.child) = None;
+    servers.net.stop_hosting();
+
+    let wanted = servers.stopping.load(Ordering::Relaxed);
+    let error = (!wanted && code != Some(0)).then(|| {
+        let log = lock(&servers.log);
+        let tail: Vec<&str> = log.tail(400).iter().map(|l| l.text.as_str()).collect();
+        why(&tail)
+    });
+    servers.note(format!("Server spento (codice {})", code.map_or("?".into(), |c| c.to_string())));
+
+    // Una copia quando si spegne: è il momento migliore, perché il mondo è fermo.
+    if let Ok(s) = servers.server(&server.id) {
+        if s.options.backups && played && now_ms().saturating_sub(s.last_backup.unwrap_or(0)) > 12 * HOUR_MS {
+            make_backup(&servers, &s.id);
+        }
+    }
+    servers.change(&app, |l| *l = Live { status: "off", id: server.id.clone(), pregen: -1, error, ..Live::default() });
+
+    // Finestra chiusa e nessun gioco aperto: il launcher era rimasto acceso solo per il server.
+    super::tray::hide(&app);
+    if app.get_webview_window("main").is_none() && !app.state::<Session>().is_running() {
+        app.exit(0);
+    }
+}
+
+/// Perché si è spento da solo, in parole semplici.
+fn why(lines: &[&str]) -> String {
+    let has = |t: &str| lines.iter().any(|l| l.contains(t));
+    if has("FAILED TO BIND TO PORT") {
+        return "Un altro programma sta usando la sua porta. Riprova ad accenderlo.".into();
+    }
+    if has("session.lock") || has("already locked") {
+        return "Il suo mondo è già aperto da un altro programma. Chiudilo e riprova.".into();
+    }
+    if has("downgrade") || has("Server attempted to load chunk saved with newer version") {
+        return "Il mondo è di una versione di Minecraft più nuova di quella del server.".into();
+    }
+    match explain(lines.iter().copied()) {
+        ("memory", _) => "È finita la memoria: dagliene di più nelle opzioni del server.".into(),
+        ("missing-mod", d) => format!("Manca una mod: {}", d),
+        ("bad-mods", d) => format!("Una mod non va d'accordo con le altre: {}", d),
+        _ => lines
+            .iter()
+            .rev()
+            .find(|l| l.contains("Exception") || l.contains("ERROR") || l.contains("Error"))
+            .map_or("Non riconosco il motivo: guarda la console del server.".into(), |l| {
+                l.trim().chars().take(240).collect()
+            }),
+    }
+}
+
+/// Chiede al server di salvare e chiudersi.
+pub fn stop(app: &tauri::AppHandle) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    match servers.live().status {
+        "off" | "stopping" => return Ok(()),
+        "preparing" => {
+            servers.cancel();
+            return Ok(());
+        }
+        _ => {}
+    }
+    servers.stopping.store(true, Ordering::Relaxed);
+    servers.change(app, |l| {
+        l.status = "stopping";
+        l.knocks.clear();
+    });
+    servers.command("stop")
+}
+
+fn last_backup(servers: &Servers, id: &str) -> u64 {
+    servers.server(id).ok().and_then(|s| s.last_backup).unwrap_or(0)
+}
+
+/// Copia a server acceso: gli si chiede di non scrivere mentre si copia.
+fn live_backup(servers: &Servers, id: &str) {
+    let _ = servers.command("save-off");
+    let _ = servers.command("save-all flush");
+    thread::sleep(Duration::from_secs(6));
+    make_backup(servers, id);
+    let _ = servers.command("save-on");
+}
+
+fn make_backup(servers: &Servers, id: &str) {
+    let Ok(server) = servers.server(id) else { return };
+    match setup::backup(&server, &now_ms().to_string()) {
+        Ok(_) => {
+            let mut store = servers.store();
+            if let Ok(s) = store.get_mut(id) {
+                s.last_backup = Some(now_ms());
+            }
+            let _ = store.save();
+            servers.note("Copia del mondo fatta.");
+        }
+        Err(e) => servers.note(e),
+    }
+}
+
+/// Il pulsante "Fai una copia adesso".
+pub fn backup_now(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let before = last_backup(&servers, id);
+    if servers.is_using(id) {
+        live_backup(&servers, id);
+    } else {
+        make_backup(&servers, id);
+    }
+    if last_backup(&servers, id) > before {
+        Ok(())
+    } else {
+        Err("Copia non riuscita: c'è già un mondo su questo server?".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn understands_every_software() {
+        for line in [
+            "[12:00:01 INFO]: Done (5.123s)! For help, type \"help\"",
+            "[12:00:01] [Server thread/INFO]: Done (5.123s)! For help, type \"help\" or \"?\"",
+            "[12:00:01] [Server thread/INFO] [minecraft/DedicatedServer]: Done (3.2s)! For help, type \"help\"",
+            "[28dic2026 12:00:01.123] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (9.1s)! For help, type \"help\"",
+        ] {
+            assert_eq!(understand(line), Some(Event::Ready), "{}", line);
+        }
+        assert_eq!(understand("[12:00:01 INFO]: Ricky joined the game"), Some(Event::Joined("Ricky")));
+        assert_eq!(understand("[12:00:01] [Server thread/INFO]: Ricky left the game"), Some(Event::Left("Ricky")));
+        assert_eq!(understand("[12:00:01 INFO]: System chat: Ricky joined the game"), Some(Event::Joined("Ricky")));
+        assert_eq!(understand("[12:00:01] [Server thread/INFO]: System chat: Ricky left the game"), Some(Event::Left("Ricky")));
+        assert_eq!(understand("[12:00:01] [Server thread/WARN]: Can't keep up! Is the server overloaded?"), Some(Event::Lag));
+        assert_eq!(understand("[12:00:01 INFO]: [Chunky] Task running for world. Processed: 300 chunks (12.50%), ETA: 0:01:00"), Some(Event::Pregen(12)));
+        assert_eq!(understand("[12:00:01 INFO]: [Chunky] Task finished for world. Processed: 5625 chunks"), Some(Event::Pregen(100)));
+        assert_eq!(understand("[12:00:01 INFO]: [Not Secure] <CR7> sì"), Some(Event::Chat("CR7", "sì")));
+        // La chat non può far credere cose false
+        for line in [
+            "[12:00:01 INFO]: <Teo> Ricky left the game",
+            "[12:00:01 INFO]: [Not Secure] <Teo> Done (1s)! For help",
+            "[12:00:01 INFO]: <Teo> Done (1s)! For help",
+            "[12:00:01 INFO]: [Not Secure] <Teo> System chat: Ricky left the game",
+        ] {
+            assert!(matches!(understand(line), Some(Event::Chat("Teo", _))), "{}", line);
+        }
+    }
+
+    #[test]
+    fn says_why_it_stopped() {
+        assert!(why(&["x", "**** FAILED TO BIND TO PORT!"]).contains("porta"));
+        assert!(why(&["java.lang.OutOfMemoryError: Java heap space"]).contains("memoria"));
+        assert!(why(&["tutto bene"]).contains("console"));
+    }
+}

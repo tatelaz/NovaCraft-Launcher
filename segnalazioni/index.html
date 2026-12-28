@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>NovaCraft</title>
+  <style>
+    body { min-height: 100vh; margin: 0; display: grid; place-items: center; padding: 24px; font: 17px/1.5 system-ui, sans-serif; color: #f2f5ff; background: #101b47; text-align: center; }
+  </style>
+</head>
+<body>
+  <!-- La cassetta delle segnalazioni di NovaCraft. Il launcher spedisce qui (src-tauri/src/report.rs):
+       i nomi dei campi devono restare uguali da tutte e due le parti. -->
+  <p>Le segnalazioni si mandano dal launcher: Impostazioni, «Segnala un problema».</p>
+  <form name="segnalazione" method="POST" data-netlify="true" netlify-honeypot="miele" hidden>
+    <input type="hidden" name="form-name" value="segnalazione">
+    <input type="text" name="miele">
+    <input type="text" name="tipo">
+    <textarea name="messaggio"></textarea>
+    <input type="text" name="contatto">
+    <input type="text" name="versione">
+    <input type="text" name="sistema">
+    <input type="text" name="gioco">
+    <input type="text" name="causa">
+    <textarea name="registro"></textarea>
+    <input type="text" name="ricevuta">
+  </form>
+</body>
+</html>

@@ -8,7 +8,7 @@
 use std::path::Path;
 
 /// Folder name of the generated pack inside `resourcepacks/`.
-const PACK_DIR: &str = "NovaCraft-Skin";
+pub const PACK_DIR: &str = "NovaCraft-Skin";
 
 /// Default skin names (1.19.3+ has nine of them, in a wide and a slim variant).
 const DEFAULT_SKINS: [&str; 9] = [

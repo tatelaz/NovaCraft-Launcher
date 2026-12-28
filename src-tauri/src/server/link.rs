@@ -1,0 +1,468 @@
+//! Il collegamento diretto fra chi ospita e i suoi amici.
+//!
+//! I due launcher si trovano grazie a una chiave (quella dentro l'invito) e poi
+//! si parlano direttamente, senza toccare il router. Il server di Minecraft non
+//! è mai su internet: ascolta solo questo computer, e siamo noi ad aprirgli la
+//! porta, sapendo già chi sta entrando.
+
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::{Endpoint, SecretKey};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::Manager;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+use super::run::{Knock, Servers};
+use super::setup;
+use super::store::{random_hex, Friend};
+use super::wire::{self, Entering, Hello, Refusal, Reply};
+use crate::minecraft::session::{lock, Session};
+use crate::store::{clean_username, now_ms};
+use crate::utils;
+
+/// Quanto aspetta chi bussa prima di arrendersi.
+const KNOCK_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// La porta della chat vocale (Simple Voice Chat usa questa).
+pub const VOICE_PORT: u16 = 24454;
+
+#[derive(Default)]
+pub struct Net {
+    /// Uno solo per tutto il launcher: serve sia a ospitare sia a entrare.
+    endpoint: tokio::sync::Mutex<Option<Endpoint>>,
+    hosting: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// Amici collegati adesso, per poterli salutare se li si toglie.
+    guests: Mutex<HashMap<String, Connection>>,
+    /// Chi aspetta una risposta alla porta.
+    waiting: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+}
+
+/// La chiave di questo launcher: è la sua carta d'identità, e non esce mai da qui.
+fn identity() -> Result<SecretKey, String> {
+    let path: PathBuf = utils::get_novacraft_dir().join("identity.key");
+    let read = || {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let text = text.trim();
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        }
+        Some(SecretKey::from_bytes(&key))
+    };
+    if let Some(key) = read() {
+        return Ok(key);
+    }
+    crate::minecraft::downloader::write_atomic(&path, random_hex(32).as_bytes())?;
+    read().ok_or_else(|| "Impossibile creare la chiave di questo launcher".to_string())
+}
+
+/// La chiave pubblica, quella che finisce negli inviti.
+pub fn public_key() -> Result<[u8; 32], String> {
+    Ok(*identity()?.public().as_bytes())
+}
+
+impl Net {
+    pub async fn endpoint(&self) -> Result<Endpoint, String> {
+        let mut slot = self.endpoint.lock().await;
+        if let Some(e) = slot.as_ref().filter(|e| !e.is_closed()) {
+            return Ok(e.clone());
+        }
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(identity()?)
+            .bind()
+            .await
+            .map_err(|e| format!("Collegamento non riuscito: {}", e))?;
+        *slot = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    /// Chiude il collegamento se non serve più a nessuno.
+    pub async fn rest(&self, still_needed: bool) {
+        if still_needed {
+            return;
+        }
+        if let Some(e) = self.endpoint.lock().await.take() {
+            e.close().await;
+        }
+    }
+
+    pub fn stop_hosting(&self) {
+        if let Some(task) = lock(&self.hosting).take() {
+            task.abort();
+        }
+        for (_, conn) in lock(&self.guests).drain() {
+            conn.close(0u32.into(), b"spento");
+        }
+        lock(&self.waiting).clear();
+    }
+
+    /// La risposta a chi ha bussato.
+    pub fn answer(&self, key: &str, yes: bool) {
+        if let Some(tx) = lock(&self.waiting).remove(key) {
+            let _ = tx.send(yes);
+        }
+    }
+
+    /// Un amico tolto dalla lista esce subito.
+    pub fn send_away(&self, key: &str) {
+        if let Some(conn) = lock(&self.guests).remove(key) {
+            conn.close(1u32.into(), b"tolto");
+        }
+    }
+}
+
+/// Il server è acceso: da adesso si può bussare.
+pub async fn host(app: tauri::AppHandle) {
+    let servers = app.state::<Servers>();
+    let opened = async {
+        let endpoint = servers.net.endpoint().await?;
+        endpoint.set_alpns(vec![wire::ALPN.to_vec()]);
+        tokio::time::timeout(Duration::from_secs(25), endpoint.online()).await.map_err(|_| "Senza internet")?;
+        Ok::<_, String>(endpoint)
+    }
+    .await;
+    let endpoint = match opened {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[NovaCraft] collegamento: {}", e);
+            return servers.change(&app, |l| l.link = if l.status == "on" { "error" } else { "" });
+        }
+    };
+    if servers.live().status != "on" {
+        return;
+    }
+    let handle = app.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    let _ = guest(app, conn).await;
+                }
+            });
+        }
+    });
+    *lock(&servers.net.hosting) = Some(task);
+    servers.change(&app, |l| l.link = "ready");
+}
+
+/// Dopo un "no", per un po' non si può richiedere.
+const REFUSED_MS: u64 = 10 * 60 * 1000;
+
+/// Decide se chi bussa può entrare. `None` = bisogna chiederlo a chi ospita.
+pub fn decide(friends: &[Friend], approve: bool, host: &str, key: &str, name: &str) -> Option<Result<(), Refusal>> {
+    let same_name = |f: &&Friend| f.name.eq_ignore_ascii_case(name);
+    let taken = name.eq_ignore_ascii_case(host) || friends.iter().filter(same_name).any(|f| f.allowed && f.key != key);
+    if taken {
+        return Some(Err(Refusal::NameTaken));
+    }
+    match friends.iter().find(|f| f.key == key) {
+        Some(f) if f.allowed => Some(Ok(())),
+        Some(f) if now_ms().saturating_sub(f.last_seen) < REFUSED_MS => Some(Err(Refusal::Refused)),
+        _ if !approve => Some(Ok(())),
+        _ => None,
+    }
+}
+
+/// Un amico alla porta: si riconosce, si chiede il permesso, si fa entrare.
+async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let key = conn.remote_id().to_string();
+    let limit = Duration::from_secs(15);
+    let (mut tx, mut rx) = tokio::time::timeout(limit, conn.accept_bi())
+        .await
+        .map_err(|_| "tempo scaduto")?
+        .map_err(|e| e.to_string())?;
+    let hello: Hello = tokio::time::timeout(limit, wire::receive(&mut rx)).await.map_err(|_| "tempo scaduto")??;
+    let name = clean_username(&hello.name);
+
+    let refuse = async |tx: &mut SendStream, why| {
+        let _ = wire::send(tx, &Reply::No { why }).await;
+        let _ = tx.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        Ok(())
+    };
+    let Some((server, port)) = servers.open() else { return refuse(&mut tx, Refusal::Off).await };
+    if server.token_bytes() != hello.token {
+        return refuse(&mut tx, Refusal::OldLink).await;
+    }
+    let host_name = app.state::<Session>().store().settings.username.clone();
+    let verdict = match decide(&server.friends, server.options.approve, &host_name, &key, &name) {
+        Some(v) => v,
+        None if hello.peek => Err(Refusal::Refused),
+        None => {
+            wire::send(&mut tx, &Reply::Wait).await?;
+            match ask_host(&app, &key, &name, &conn).await {
+                true => Ok(()),
+                false => {
+                    remember(&servers, &server.id, &key, &name, false);
+                    Err(Refusal::Refused)
+                }
+            }
+        }
+    };
+    if let Err(why) = verdict {
+        return refuse(&mut tx, why).await;
+    }
+    let welcome = |servers: &Servers| Reply::Welcome { card: Box::new(servers.card(&server, &host_name)) };
+    wire::send(&mut tx, &welcome(&servers)).await?;
+    if hello.peek {
+        let _ = tx.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        return Ok(());
+    }
+
+    remember(&servers, &server.id, &key, &name, true);
+    lock(&servers.net.guests).insert(key.clone(), conn.clone());
+    let voice = tauri::async_runtime::spawn(voice_to_server(conn.clone(), VOICE_PORT));
+    while let Ok((tx, rx)) = conn.accept_bi().await {
+        let (dir, name, needs) = (server.path(), name.clone(), servers.needs());
+        tauri::async_runtime::spawn(async move { channel(tx, rx, port, &name, &dir, &needs).await });
+    }
+    voice.abort();
+    // Se nel frattempo è rientrato, in elenco c'è già il collegamento nuovo.
+    let mut guests = lock(&servers.net.guests);
+    if guests.get(&key).is_some_and(|c| c.stable_id() == conn.stable_id()) {
+        guests.remove(&key);
+    }
+    Ok(())
+}
+
+/// "Luca vuole entrare": aspetta la risposta, senza bloccare gli altri.
+async fn ask_host(app: &tauri::AppHandle, key: &str, name: &str, conn: &Connection) -> bool {
+    let servers = app.state::<Servers>();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lock(&servers.net.waiting).insert(key.to_string(), tx);
+    let knock = Knock { key: key.to_string(), name: name.to_string() };
+    servers.change(app, |l| {
+        l.knocks.retain(|k| k.key != knock.key);
+        l.knocks.push(knock);
+    });
+    super::tray::someone_knocks(app, name);
+    let answer = tokio::select! {
+        a = rx => a.unwrap_or(false),
+        _ = conn.closed() => false,
+        _ = tokio::time::sleep(KNOCK_LIMIT) => false,
+    };
+    lock(&servers.net.waiting).remove(key);
+    servers.change(app, |l| l.knocks.retain(|k| k.key != key));
+    answer
+}
+
+fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool) {
+    let mut store = servers.store();
+    if let Ok(s) = store.get_mut(id) {
+        s.friends.retain(|f| f.key != key);
+        s.friends.push(Friend { key: key.into(), name: name.into(), allowed, last_seen: now_ms() });
+    }
+    let _ = store.save();
+}
+
+/// Un canale aperto da un amico già riconosciuto.
+async fn channel(
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    port: u16,
+    name: &str,
+    dir: &std::path::Path,
+    needs: &[wire::Need],
+) -> Result<(), String> {
+    let err = |e: std::io::Error| e.to_string();
+    match rx.read_u8().await.map_err(err)? {
+        wire::GAME => {
+            let _here = Playing::start();
+            play_through(tx, rx, port, name).await
+        }
+        wire::FILE => {
+            let mut sha1 = [0; 40];
+            rx.read_exact(&mut sha1).await.map_err(|e| e.to_string())?;
+            let sha1 = String::from_utf8_lossy(&sha1).to_string();
+            // Solo i file che servono per entrare, mai altro.
+            let need = needs.iter().find(|n| n.sha1 == sha1).ok_or("file non richiesto")?;
+            let file = utils::bare_file_name(&need.file)?;
+            let path = ["mods", setup::CLIENT_MODS].iter().map(|f| dir.join(f).join(&file)).find(|p| p.is_file());
+            let mut data = tokio::fs::File::open(path.ok_or("file sparito")?).await.map_err(err)?;
+            tokio::io::copy(&mut data, &mut tx).await.map_err(err)?;
+            tx.finish().map_err(|e| e.to_string())
+        }
+        _ => Err("canale sconosciuto".into()),
+    }
+}
+
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// Conta una partita finché esiste, comunque vada a finire.
+struct Playing;
+
+impl Playing {
+    fn start() -> Self {
+        PLAYING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        PLAYING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// C'è almeno un amico che sta giocando?
+pub fn someone_plays() -> bool {
+    PLAYING.load(Ordering::Relaxed) > 0
+}
+
+/// Fa passare il gioco verso il server, dopo aver controllato il nome.
+async fn play_through(mut tx: SendStream, mut rx: RecvStream, port: u16, name: &str) -> Result<(), String> {
+    let mut first = Vec::new();
+    let mut part = [0; 1024];
+    loop {
+        match wire::who_enters(&first) {
+            Entering::More if first.len() < 8192 => {}
+            Entering::Ping => break,
+            Entering::Login(n) if n.eq_ignore_ascii_case(name) => break,
+            _ => {
+                let _ = tx.finish();
+                return Err("nome diverso da quello approvato".into());
+            }
+        }
+        match rx.read(&mut part).await.map_err(|e| e.to_string())? {
+            Some(n) => first.extend(&part[..n]),
+            None => return Ok(()),
+        }
+    }
+    let mut server = TcpStream::connect(("127.0.0.1", port)).await.map_err(|e| e.to_string())?;
+    let _ = server.set_nodelay(true);
+    server.write_all(&first).await.map_err(|e| e.to_string())?;
+    let (mut from_server, mut to_server) = server.split();
+    tokio::select! {
+        r = tokio::io::copy(&mut rx, &mut to_server) => { r.map_err(|e| e.to_string())?; }
+        r = tokio::io::copy(&mut from_server, &mut tx) => { r.map_err(|e| e.to_string())?; }
+    }
+    let _ = tx.finish();
+    Ok(())
+}
+
+/// La chat vocale viaggia a pacchettini sciolti: se uno si perde, pazienza.
+async fn voice_to_server(conn: Connection, port: u16) {
+    let Ok(socket) = UdpSocket::bind("127.0.0.1:0").await else { return };
+    if socket.connect(("127.0.0.1", port)).await.is_err() {
+        return;
+    }
+    let mut buf = [0; 2048];
+    loop {
+        tokio::select! {
+            packet = conn.read_datagram() => match packet {
+                Ok(data) => drop(socket.send(&data).await),
+                Err(_) => return,
+            },
+            // Se nessuno ascolta su quella porta Windows si lamenta: non importa.
+            got = socket.recv(&mut buf) => match got {
+                Ok(n) => drop(conn.send_datagram(bytes::Bytes::copy_from_slice(&buf[..n]))),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Due launcher veri collegati fra loro, con un finto gioco e un finto
+    /// server ai capi: passano il gioco, la voce, e non passa chi cambia nome.
+    #[test]
+    fn game_and_voice_cross_the_bridge() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let test = async {
+            let make = || Endpoint::builder(presets::Minimal).alpns(vec![wire::ALPN.to_vec()]).bind();
+            let (host, friend) = (make().await.unwrap(), make().await.unwrap());
+            let (there, here) = tokio::join!(async { host.accept().await.unwrap().await.unwrap() }, friend.connect(host.addr(), wire::ALPN));
+            let here = here.unwrap();
+
+            // Chi ospita: un server che ripete quello che sente, e la voce uguale.
+            let game = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let game_port = game.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = game.accept().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = s.split();
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+            let voice = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let voice_port = voice.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut buf = [0; 2048];
+                while let Ok((n, from)) = voice.recv_from(&mut buf).await {
+                    let _ = voice.send_to(&buf[..n], from).await;
+                }
+            });
+            tokio::spawn(voice_to_server(there.clone(), voice_port));
+            tokio::spawn(async move {
+                while let Ok((tx, rx)) = there.accept_bi().await {
+                    tokio::spawn(async move { channel(tx, rx, game_port, "Ricky", std::path::Path::new("."), &[]).await });
+                }
+            });
+
+            // L'amico: la porta del gioco e quella della voce sul suo computer.
+            let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let door_at = door.local_addr().unwrap();
+            tokio::spawn(super::super::visit::carry(door, here.clone()));
+            let ear = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let ear_at = ear.local_addr().unwrap();
+            tokio::spawn(super::super::visit::voice_to_friend(here.clone(), ear));
+
+            let mut game = TcpStream::connect(door_at).await.unwrap();
+            let mut sent = wire::tests::hello(2, "Ricky");
+            sent.extend(vec![7u8; 300_000]);
+            let mut back = vec![0; sent.len()];
+            let (mut r, mut w) = game.split();
+            let (wrote, read) = tokio::join!(w.write_all(&sent), r.read_exact(&mut back));
+            (wrote.unwrap(), read.unwrap());
+            assert!(back == sent, "il gioco arriva diverso");
+            assert!(someone_plays(), "chi gioca va contato");
+            drop(game);
+            while someone_plays() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let mouth = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for size in [40, 400, 1100] {
+                let word = vec![size as u8; size];
+                let mut buf = [0; 2048];
+                mouth.send_to(&word, ear_at).await.unwrap();
+                let (n, _) = tokio::time::timeout(Duration::from_secs(5), mouth.recv_from(&mut buf)).await.expect("la voce non torna").unwrap();
+                assert_eq!(&buf[..n], &word[..], "pacchetto da {}", size);
+            }
+
+            let mut thief = TcpStream::connect(door_at).await.unwrap();
+            thief.write_all(&wire::tests::hello(2, "CR7")).await.unwrap();
+            let mut buf = [0; 16];
+            assert_eq!(thief.read(&mut buf).await.unwrap_or(0), 0, "un nome diverso non deve passare");
+        };
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), test).await.expect("troppo lento") });
+    }
+
+    #[test]
+    fn who_can_enter() {
+        let f = |key: &str, name: &str, allowed| Friend { key: key.into(), name: name.into(), allowed, last_seen: 0 };
+        let friends = [f("k1", "Ricky", true), f("k2", "Sofi", false)];
+        let ask = |key, name| decide(&friends, true, "CR7", key, name);
+        assert_eq!(ask("k1", "Ricky"), Some(Ok(())));
+        assert_eq!(ask("k1", "RickyNuovo"), Some(Ok(()))); // stesso launcher, nome cambiato
+        assert_eq!(ask("k9", "Luca"), None);
+        assert_eq!(ask("k2", "Sofi"), None); // rifiutata tempo fa: può richiedere
+        let just_refused = [Friend { last_seen: now_ms(), ..f("k2", "Sofi", false) }];
+        assert_eq!(decide(&just_refused, true, "CR7", "k2", "Sofi"), Some(Err(Refusal::Refused)));
+        // Nessuno entra col nome di un altro, nemmeno con quello di chi ospita
+        assert_eq!(ask("k9", "ricky"), Some(Err(Refusal::NameTaken)));
+        assert_eq!(ask("k1", "cr7"), Some(Err(Refusal::NameTaken)));
+        assert_eq!(decide(&friends, false, "CR7", "k9", "Luca"), Some(Ok(())));
+        assert_eq!(decide(&friends, false, "CR7", "k9", "CR7"), Some(Err(Refusal::NameTaken)));
+    }
+}

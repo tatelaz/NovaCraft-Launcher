@@ -1,0 +1,706 @@
+//! La partita in corso: preparazione, avvio, log, chiusura e ore giocate.
+//!
+//! Vive nel backend e non nella pagina, perché mentre si gioca la finestra del
+//! launcher può sparire del tutto per lasciare la memoria a Minecraft.
+
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+use tauri::{Emitter, Manager};
+
+use super::downloader::{Progress, Reporter, Tracker};
+use super::install::{self, Ready};
+use super::launch::{self, LaunchSpec};
+use super::{modrinth, skinpack};
+use crate::store::{now_ms, Profile, Store};
+use crate::{files, utils};
+
+pub const MAX_LOG_LINES: usize = 4000;
+/// Righe di log mostrate per spiegare un crash.
+const CRASH_LINES: usize = 60;
+pub const CANCELLED: &str = "annullato";
+
+/// Un lucchetto che non si blocca mai, nemmeno se un altro thread è andato in errore.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GameState {
+    /// "idle", "preparing" o "running".
+    pub status: &'static str,
+    pub profile_id: String,
+    /// Inizio della partita, in millisecondi dal 1970.
+    pub since: u64,
+}
+
+/// Com'è andata l'ultima partita.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitReport {
+    pub profile_id: String,
+    pub secs: u64,
+    pub crashed: bool,
+    pub code: Option<i32>,
+    pub log: String,
+    pub crash_report: Option<String>,
+    /// Causa riconosciuta: "memory", "missing-mod", "bad-mods", "graphics" o vuota.
+    pub cause: &'static str,
+    /// La riga di log che spiega la causa.
+    pub detail: String,
+    pub new_shots: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct LogLine {
+    pub err: bool,
+    pub text: String,
+}
+
+/// Le ultime righe del log, numerate: la console chiede solo quelle nuove.
+#[derive(Default)]
+pub struct LogBuffer {
+    lines: VecDeque<LogLine>,
+    next: u64,
+}
+
+impl LogBuffer {
+    pub fn push(&mut self, err: bool, text: String) {
+        self.lines.push_back(LogLine { err, text });
+        self.next += 1;
+        if self.lines.len() > MAX_LOG_LINES {
+            self.lines.pop_front();
+        }
+    }
+
+    pub fn page(&self, seq: u64) -> LogPage {
+        LogPage { next: self.next, lines: self.since(seq) }
+    }
+
+    fn since(&self, seq: u64) -> Vec<LogLine> {
+        let first = self.next - self.lines.len() as u64;
+        self.lines.iter().skip(seq.saturating_sub(first) as usize).cloned().collect()
+    }
+
+    pub fn tail(&self, n: usize) -> Vec<&LogLine> {
+        self.lines.iter().skip(self.lines.len().saturating_sub(n)).collect()
+    }
+}
+
+#[derive(Serialize)]
+pub struct LogPage {
+    pub next: u64,
+    pub lines: Vec<LogLine>,
+}
+
+pub struct Session {
+    store: Mutex<Store>,
+    game: Mutex<GameState>,
+    log: Mutex<LogBuffer>,
+    progress: Arc<Mutex<Progress>>,
+    cancel: tokio::sync::Notify,
+    child: Mutex<Option<Child>>,
+    /// L'utente ha chiuso il gioco dal launcher: non è un crash.
+    stopped: AtomicBool,
+    /// È stato il launcher a togliere la finestra (e quindi deve rimetterla).
+    window_freed: AtomicBool,
+    last_exit: Mutex<Option<ExitReport>>,
+}
+
+impl Session {
+    pub fn new() -> Session {
+        Session {
+            store: Mutex::new(Store::load()),
+            game: Mutex::new(GameState { status: "idle", ..Default::default() }),
+            log: Mutex::default(),
+            progress: Arc::default(),
+            cancel: tokio::sync::Notify::new(),
+            child: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            window_freed: AtomicBool::new(false),
+            last_exit: Mutex::default(),
+        }
+    }
+
+    pub fn store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.store)
+    }
+
+    pub fn profile(&self, id: &str) -> Result<Profile, String> {
+        self.store().profile(id).cloned()
+    }
+
+    pub fn game(&self) -> GameState {
+        lock(&self.game).clone()
+    }
+
+    pub fn progress(&self) -> Progress {
+        lock(&self.progress).clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        lock(&self.game).status == "running"
+    }
+
+    pub fn is_busy(&self, profile_id: &str) -> bool {
+        let g = lock(&self.game);
+        g.status != "idle" && g.profile_id == profile_id
+    }
+
+    /// L'esito dell'ultima partita, una volta sola.
+    pub fn take_exit(&self) -> Option<ExitReport> {
+        lock(&self.last_exit).take()
+    }
+
+    pub fn log_since(&self, seq: u64) -> LogPage {
+        lock(&self.log).page(seq)
+    }
+
+    pub fn note(&self, text: impl Into<String>) {
+        lock(&self.log).push(false, format!("[NovaCraft] {}", text.into()));
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
+    /// Chiude il gioco dal launcher.
+    pub fn stop(&self) -> Result<(), String> {
+        self.stopped.store(true, Ordering::Relaxed);
+        match lock(&self.child).as_mut() {
+            Some(child) => child.kill().map_err(|e| format!("Impossibile chiudere il gioco: {}", e)),
+            None => Ok(()),
+        }
+    }
+
+    fn set_game(&self, app: &tauri::AppHandle, state: GameState) {
+        *lock(&self.game) = state.clone();
+        let _ = app.emit("game", state);
+    }
+
+    /// Prende il posto di "occupato": una sola preparazione o partita alla volta.
+    fn begin(&self, app: &tauri::AppHandle, profile_id: &str) -> Result<(), String> {
+        {
+            let mut game = lock(&self.game);
+            match game.status {
+                "idle" => {}
+                "running" => return Err("Minecraft è già aperto".to_string()),
+                _ => return Err("Sto già preparando un'isola: aspetta che finisca".to_string()),
+            }
+            game.status = "preparing";
+        }
+        *lock(&self.progress) = Progress { phase: "check", ..Default::default() };
+        self.set_game(app, GameState { status: "preparing", profile_id: profile_id.into(), since: 0 });
+        Ok(())
+    }
+
+    fn idle(&self, app: &tauri::AppHandle) {
+        self.set_game(app, GameState { status: "idle", ..Default::default() });
+    }
+}
+
+/// Esegue un lavoro lungo con avanzamento, annullabile, sull'isola indicata.
+pub async fn with_progress<T, F, Fut>(app: &tauri::AppHandle, profile_id: &str, job: F) -> Result<T, String>
+where
+    F: FnOnce(Arc<Tracker>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let session = app.state::<Session>();
+    session.begin(app, profile_id)?;
+    let tracker = Tracker::new();
+    let reporter = Reporter::start(app.clone(), "progress", tracker.clone(), session.progress.clone());
+    let result = tokio::select! {
+        r = job(tracker) => r,
+        _ = session.cancel.notified() => Err(CANCELLED.to_string()),
+    };
+    drop(reporter);
+    if result.is_err() {
+        session.idle(app);
+    }
+    result
+}
+
+/// Il pulsante "Gioca": prepara, avvia e resta a guardare.
+pub async fn play(
+    app: tauri::AppHandle,
+    profile_id: String,
+    world: Option<String>,
+    join: Option<u16>,
+) -> Result<(), String> {
+    let session = app.state::<Session>();
+    let profile = session.profile(&profile_id)?;
+    let ready = with_progress(&app, &profile_id, |t| {
+        let profile = profile.clone();
+        async move { install::prepare(&profile, &t, false).await }
+    })
+    .await?;
+    if let Err(e) = start(&app, profile, ready, world, join) {
+        session.idle(&app);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Ricontrolla a fondo tutti i file di un'isola e riscarica quelli rovinati.
+pub async fn repair(app: tauri::AppHandle, profile_id: String) -> Result<(), String> {
+    let session = app.state::<Session>();
+    let profile = session.profile(&profile_id)?;
+    with_progress(&app, &profile_id, |t| async move { install::prepare(&profile, &t, true).await }).await?;
+    session.idle(&app);
+    Ok(())
+}
+
+pub fn finish_job(app: &tauri::AppHandle) {
+    app.state::<Session>().idle(app);
+}
+
+fn start(
+    app: &tauri::AppHandle,
+    profile: Profile,
+    ready: Ready,
+    world: Option<String>,
+    join: Option<u16>,
+) -> Result<(), String> {
+    let session = app.state::<Session>();
+    let base = utils::get_novacraft_dir();
+    let game_dir = profile.game_dir();
+    std::fs::create_dir_all(&game_dir).map_err(|e| format!("Impossibile creare la cartella di gioco: {}", e))?;
+
+    let (username, free_on_play) = {
+        let mut store = session.store();
+        store.settings.remember_name();
+        if let Ok(p) = store.profile_mut(&profile.id) {
+            p.last_played = Some(now_ms());
+        }
+        let _ = store.save();
+        (store.settings.username.clone(), store.settings.free_on_play)
+    };
+
+    // La skin personalizzata diventa visibile in gioco con un pacchetto risorse.
+    let skin = files::custom_skin_path(&username);
+    if let Err(e) = skinpack::apply(&game_dir, skin.exists().then_some(skin.as_path()), ready.vanilla.is_legacy()) {
+        session.note(format!("Skin personalizzata non applicata: {}", e));
+    }
+
+    let mods = if profile.is_modded() { modrinth::count_enabled_mods(&game_dir) } else { 0 };
+    let ram_mb = match profile.ram_mb {
+        0 => launch::auto_ram_mb(utils::system_ram_mb(), mods, ready.vanilla.is_legacy()),
+        n => n,
+    };
+    let world = world.map(|w| utils::bare_file_name(&w)).transpose()?;
+    if world.is_some() || join.is_some() {
+        skip_welcome(&game_dir);
+    }
+    let args = launch::build_command(&LaunchSpec {
+        base_dir: &base,
+        game_dir: &game_dir,
+        vanilla: &ready.vanilla,
+        loader: ready.loader.as_ref(),
+        username: &username,
+        ram_mb,
+        world: world.as_deref(),
+        join,
+    })?;
+
+    *lock(&session.log) = LogBuffer::default();
+    session.note(format!(
+        "Avvio di Minecraft {} ({}), {} MB di memoria, giocatore {}",
+        ready.vanilla.id,
+        profile.loader().name(),
+        ram_mb,
+        username
+    ));
+
+    let started_at = SystemTime::now();
+    let mut child = Command::new(&ready.java)
+        .args(&args)
+        .current_dir(&game_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Impossibile avviare Minecraft: {}", e))?;
+
+    let mut readers = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        readers.push(read_log(app.clone(), out, false));
+    }
+    if let Some(err) = child.stderr.take() {
+        readers.push(read_log(app.clone(), err, true));
+    }
+    session.stopped.store(false, Ordering::Relaxed);
+    *lock(&session.child) = Some(child);
+    session.set_game(app, GameState { status: "running", profile_id: profile.id.clone(), since: now_ms() });
+
+    let app = app.clone();
+    thread::spawn(move || watch(app, profile.id, game_dir, started_at, readers, free_on_play));
+    Ok(())
+}
+
+/// Segue la partita fino alla fine (in un thread a parte, quasi sempre addormentato).
+fn watch(
+    app: tauri::AppHandle,
+    profile_id: String,
+    game_dir: PathBuf,
+    started_at: SystemTime,
+    readers: Vec<thread::JoinHandle<()>>,
+    free_on_play: bool,
+) {
+    let session = app.state::<Session>();
+    let started = Instant::now();
+    let mut saved = 0;
+    let mut freed = !free_on_play;
+
+    let code = loop {
+        thread::sleep(Duration::from_millis(400));
+        let status = match lock(&session.child).as_mut() {
+            Some(child) => child.try_wait(),
+            None => break None,
+        };
+        match status {
+            Ok(None) => {}
+            Ok(Some(s)) => break s.code(),
+            Err(_) => break None,
+        }
+        let secs = started.elapsed().as_secs();
+        // Un minuto alla volta: anche se salta la corrente le ore giocate restano.
+        if secs >= saved + 60 {
+            add_play_time(&session, &profile_id, secs - saved);
+            saved = secs;
+        }
+        // Appena il gioco ha la sua finestra, il launcher si fa da parte.
+        if !freed && (secs >= 25 || (secs >= 3 && game_window_ready(&session))) {
+            freed = true;
+            if let Some(window) = app.get_webview_window("main") {
+                session.window_freed.store(true, Ordering::Relaxed);
+                let _ = window.destroy();
+            }
+        }
+    };
+    for r in readers {
+        let _ = r.join();
+    }
+    *lock(&session.child) = None;
+
+    let secs = started.elapsed().as_secs();
+    add_play_time(&session, &profile_id, secs - saved);
+    let stopped = session.stopped.load(Ordering::Relaxed);
+    // Forge e NeoForge, se manca una mod, non si chiudono: mostrano una pagina
+    // d'errore in inglese. Per chi gioca è comunque una partita non partita.
+    // Lo stesso fanno i Minecraft antichi quando mancano i driver video.
+    let refused = lock(&session.log).lines.iter().any(|l| [FORGE_REFUSES, NO_DRIVERS].iter().any(|s| l.text.contains(s)));
+    let crashed = !stopped && (code != Some(0) || refused);
+    let (cause, detail, tail) = {
+        let log = lock(&session.log);
+        let (cause, detail) = if crashed { explain(log.lines.iter().map(|l| l.text.as_str())) } else { ("", String::new()) };
+        let tail = if crashed {
+            log.tail(CRASH_LINES).iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+        } else {
+            String::new()
+        };
+        (cause, detail, tail)
+    };
+    session.note(format!("Minecraft chiuso (codice {}, dopo {} s)", code.map_or("?".into(), |c| c.to_string()), secs));
+
+    let report = ExitReport {
+        profile_id,
+        secs,
+        crashed,
+        code,
+        log: tail,
+        crash_report: crashed.then(|| newest_since(&game_dir.join("crash-reports"), started_at)).flatten(),
+        cause,
+        detail,
+        new_shots: count_since(&game_dir.join("screenshots"), started_at),
+    };
+    *lock(&session.last_exit) = Some(report);
+    session.idle(&app);
+
+    if session.window_freed.swap(false, Ordering::Relaxed) {
+        // La finestra l'avevamo tolta noi: rimettila, e dirà com'è andata.
+        if app.get_webview_window("main").is_none() {
+            open_window(&app);
+        }
+    } else if app.get_webview_window("main").is_none() && app.state::<crate::server::run::Servers>().is_off() {
+        // L'ha chiusa l'utente mentre giocava: non serve più restare aperti.
+        app.exit(0);
+    }
+    let _ = app.emit("exited", ());
+}
+
+/// Apre (o riapre) la finestra del launcher; se c'è già la porta davanti.
+/// Va chiamata da un thread qualsiasi tranne quello principale.
+pub fn open_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    crate::server::tray::hide(app);
+    let Some(config) = app.config().app.windows.first().cloned() else { return };
+    match tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|b| b.build()) {
+        Ok(_) => {}
+        Err(e) => eprintln!("[NovaCraft] Impossibile riaprire la finestra: {}", e),
+    }
+}
+
+fn add_play_time(session: &Session, profile_id: &str, secs: u64) {
+    let mut store = session.store();
+    if let Ok(p) = store.profile_mut(profile_id) {
+        p.play_secs += secs;
+        p.last_played = Some(now_ms());
+    }
+    let _ = store.save();
+}
+
+/// Il gioco ha già aperto la sua finestra? Lo si capisce da quello che scrive.
+fn game_window_ready(session: &Session) -> bool {
+    const SIGNS: [&str; 5] = [
+        "Sound engine started",
+        "OpenAL initialized",
+        "Starting up SoundSystem",
+        "Created: ",
+        "Narrator library",
+    ];
+    lock(&session.log).lines.iter().any(|l| SIGNS.iter().any(|s| l.text.contains(s)))
+}
+
+/// Legge l'uscita del gioco riga per riga.
+///
+/// Attenzione: Java su Windows può scrivere lettere accentate non in UTF-8. Si
+/// leggono quindi byte grezzi: fermarsi alla prima riga "strana" lascerebbe
+/// riempire il canale, e il gioco si bloccherebbe.
+fn read_log<R: Read + Send + 'static>(app: tauri::AppHandle, stream: R, err: bool) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let session = app.state::<Session>();
+        let mut reader = BufReader::new(stream);
+        let mut xml = XmlLog::default();
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = decode(&raw);
+            if let Some(text) = xml.clean(line.trim_end_matches(['\r', '\n'])) {
+                lock(&session.log).push(err, text);
+            }
+        }
+    })
+}
+
+/// UTF-8 se lo è, altrimenti la codifica dell'Europa occidentale di Windows.
+pub fn decode(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw.iter().map(|b| *b as char).collect(),
+    }
+}
+
+/// Con la configurazione di Mojang (versioni 1.7 – 1.18) il log esce in XML:
+/// qui torna leggibile.
+#[derive(Default)]
+struct XmlLog {
+    prefix: String,
+}
+
+impl XmlLog {
+    fn clean(&mut self, line: &str) -> Option<String> {
+        let t = line.trim_start();
+        if t.starts_with("<log4j:Event ") {
+            let attr = |name: &str| {
+                t.split_once(&format!("{}=\"", name))
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map_or("", |(v, _)| v)
+            };
+            self.prefix = format!("[{}/{}]: ", attr("thread"), attr("level"));
+            return None;
+        }
+        if t.starts_with("</log4j:Event") {
+            return None;
+        }
+        if !line.contains("log4j:") && !line.contains("]]>") {
+            return Some(line.to_string());
+        }
+        let message = t.starts_with("<log4j:Message>");
+        let mut text = if message || t.starts_with("<log4j:") { t.to_string() } else { line.to_string() };
+        for tag in ["<log4j:Message>", "</log4j:Message>", "<log4j:Throwable>", "</log4j:Throwable>", "<![CDATA[", "]]>"] {
+            text = text.replace(tag, "");
+        }
+        if message {
+            text.insert_str(0, &self.prefix);
+        }
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
+/// Al primissimo avvio Minecraft mostra "Benvenuto" e aspetta un clic: chi va
+/// dritto in un mondo o in un server resterebbe fermo lì. Se il file non si
+/// lascia scrivere pazienza, comparirà quella schermata.
+fn skip_welcome(game_dir: &Path) {
+    let path = game_dir.join("options.txt");
+    let original = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(updated) = without_welcome(&original) {
+        let _ = std::fs::write(&path, updated);
+    }
+}
+
+fn without_welcome(options: &str) -> Option<String> {
+    const SEEN: &str = "onboardAccessibility:false";
+    if options.contains(SEEN) {
+        return None;
+    }
+    if options.contains("onboardAccessibility:true") {
+        return Some(options.replace("onboardAccessibility:true", SEEN));
+    }
+    let gap = if options.is_empty() || options.ends_with('\n') { "" } else { "\n" };
+    Some(format!("{options}{gap}{SEEN}\n"))
+}
+
+const NO_DRIVERS: &str = "Pixel format not accelerated";
+const FORGE_REFUSES: &str = "Missing or unsupported mandatory dependencies";
+
+/// Traduce la riga con cui Forge e NeoForge dicono che cosa manca:
+/// "Mod ID: 'mantle', Requested by: 'tconstruct', Expected range: '[1.9,)', Actual version: '[MISSING]'"
+fn missing_dependency(line: &str) -> Option<String> {
+    let field = |name: &str| line.split_once(&format!("{}: '", name))?.1.split_once('\'').map(|(v, _)| v);
+    let (needed, by) = (field("Mod ID")?, field("Requested by")?);
+    let least = field("Expected range")
+        .map(|r| r.trim_start_matches(['[', '(']).split([',', ']', ')']).next().unwrap_or_default())
+        .filter(|v| !v.is_empty())
+        .map_or(String::new(), |v| format!(" dalla versione {} in su", v));
+    Some(match field("Actual version").filter(|v| !v.contains("MISSING")) {
+        Some(have) => format!("{} vuole {}{}, ma qui c'è la {}", by, needed, least, have),
+        None => format!("{} vuole {}{}, che non c'è", by, needed, least),
+    })
+}
+
+/// Riconosce le cause di crash più comuni e la riga che le racconta.
+pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, String) {
+    const CAUSES: [(&str, &[&str]); 4] = [
+        ("memory", &["OutOfMemoryError", "Could not reserve enough space", "insufficient memory"]),
+        (
+            "missing-mod",
+            &[
+                "which is missing!",
+                "requires any version of",
+                "only wrong versions are present", // Quilt
+                "is not present",
+                "ModResolutionException",
+                // Forge e NeoForge
+                "Requested by:",
+                "MissingModsException",
+                FORGE_REFUSES,
+            ],
+        ),
+        (
+            "bad-mods",
+            &["Incompatible mods found", "Mixin apply failed", "MixinApplyError", "mixin.throwables", "Could not execute entrypoint", "LoaderExceptionModCrash", "ModLoadingException"],
+        ),
+        ("graphics", &["GLFW error 65542", "GLFW error 65543", NO_DRIVERS, "does not support OpenGL", "WGL: The driver does not appear to support OpenGL"]),
+    ];
+    let lines: Vec<&str> = lines.collect();
+    for (cause, signs) in CAUSES {
+        for sign in signs {
+            if let Some(line) = lines.iter().find(|l| l.contains(sign)) {
+                if let Some(text) = missing_dependency(line) {
+                    return (cause, text);
+                }
+                return (cause, line.trim().trim_start_matches("- ").chars().take(400).collect());
+            }
+        }
+    }
+    ("", String::new())
+}
+
+fn newest_since(dir: &Path, since: SystemTime) -> Option<String> {
+    files_since(dir, since).max_by_key(|(t, _)| *t).map(|(_, p)| p.to_string_lossy().to_string())
+}
+
+fn count_since(dir: &Path, since: SystemTime) -> usize {
+    files_since(dir, since).count()
+}
+
+fn files_since(dir: &Path, since: SystemTime) -> impl Iterator<Item = (SystemTime, PathBuf)> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(move |e| {
+        let modified = e.metadata().ok()?.modified().ok()?;
+        (modified >= since).then(|| (modified, e.path()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goes_straight_in() {
+        assert_eq!(without_welcome("").as_deref(), Some("onboardAccessibility:false\n"));
+        assert_eq!(
+            without_welcome("fov:0.0\r\nonboardAccessibility:true\r\nlang:it_it\r\n").as_deref(),
+            Some("fov:0.0\r\nonboardAccessibility:false\r\nlang:it_it\r\n")
+        );
+        assert_eq!(without_welcome("fov:0.0").as_deref(), Some("fov:0.0\nonboardAccessibility:false\n"));
+        assert_eq!(without_welcome("onboardAccessibility:false\n"), None);
+    }
+
+    #[test]
+    fn log_pages_only_give_new_lines() {
+        let mut log = LogBuffer::default();
+        for i in 0..5 {
+            log.push(false, format!("riga {}", i));
+        }
+        assert_eq!(log.since(0).len(), 5);
+        assert_eq!(log.since(3).len(), 2);
+        assert_eq!(log.since(5).len(), 0);
+        for i in 0..MAX_LOG_LINES {
+            log.push(false, i.to_string());
+        }
+        assert_eq!(log.lines.len(), MAX_LOG_LINES);
+        assert_eq!(log.since(0).len(), MAX_LOG_LINES);
+        assert_eq!(log.since(log.next - 1).len(), 1);
+    }
+
+    #[test]
+    fn accented_logs_never_stop_the_reader() {
+        assert_eq!(decode("perché".as_bytes()), "perché");
+        assert_eq!(decode(b"perch\xe9"), "perché"); // codifica di Windows
+    }
+
+    #[test]
+    fn xml_logs_become_readable() {
+        let mut x = XmlLog::default();
+        assert_eq!(x.clean(r#"<log4j:Event logger="a" timestamp="1" level="INFO" thread="main">"#), None);
+        assert_eq!(
+            x.clean("  <log4j:Message><![CDATA[Setting user: Steve]]></log4j:Message>").as_deref(),
+            Some("[main/INFO]: Setting user: Steve")
+        );
+        assert_eq!(x.clean("</log4j:Event>"), None);
+        assert_eq!(x.clean("riga normale").as_deref(), Some("riga normale"));
+    }
+
+    #[test]
+    fn explains_common_crashes() {
+        let (c, d) = explain(["ok", "\t - Mod 'Sodium Extra' requires any version of sodium, which is missing!"].into_iter());
+        assert_eq!(c, "missing-mod");
+        assert!(d.starts_with("Mod 'Sodium Extra'"));
+        let forge = "\tMod ID: 'neoforge', Requested by: 'create', Expected range: '[21.1.219,)', Actual version: '21.1.200'";
+        let (c, d) = explain([FORGE_REFUSES, forge].into_iter());
+        assert_eq!((c, d.as_str()), ("missing-mod", "create vuole neoforge dalla versione 21.1.219 in su, ma qui c'è la 21.1.200"));
+        assert_eq!(
+            missing_dependency("Mod ID: 'mantle', Requested by: 'tconstruct', Expected range: '', Actual version: '[MISSING]'").unwrap(),
+            "tconstruct vuole mantle, che non c'è"
+        );
+        assert_eq!(explain(["java.lang.OutOfMemoryError: Java heap space"].into_iter()).0, "memory");
+        assert_eq!(explain(["org.lwjgl.LWJGLException: Pixel format not accelerated"].into_iter()).0, "graphics");
+        assert_eq!(explain(["tutto bene"].into_iter()).0, "");
+    }
+}
