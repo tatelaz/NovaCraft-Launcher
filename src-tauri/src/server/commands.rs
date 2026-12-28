@@ -12,7 +12,7 @@ use super::setup::{self, Backup};
 use super::store::{Server, ServerStore, Software};
 use super::visit::{self, VisitState, Visits};
 use super::wire::Card;
-use super::{link, software};
+use super::{link, names, software};
 use crate::files;
 use crate::minecraft::downloader::Progress;
 use crate::minecraft::session::{self, lock, LogPage, Session};
@@ -339,6 +339,7 @@ pub fn server_forget_friend(servers: State<'_, Servers>, id: String, key: String
     let mut store = servers.store();
     let server = store.get_mut(&id)?;
     server.friends.retain(|f| f.key != key);
+    names::forget(&mut server.names, &key);
     let copy = server.clone();
     store.save()?;
     Ok(copy)

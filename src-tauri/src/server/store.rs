@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
+use super::names::{self, Claim};
 use crate::minecraft::downloader::write_atomic;
 use crate::minecraft::loader::Loader;
 use crate::store::{clean_username, now_ms, BIOMES};
@@ -159,6 +160,8 @@ pub struct Server {
     pub options: Options,
     pub rules: Rules,
     pub friends: Vec<Friend>,
+    /// Tutti i nomi usati qui, e di chi sono.
+    pub names: Vec<Claim>,
     /// Il segreto dentro al link: rifacendolo, i vecchi inviti non valgono più.
     pub token: String,
     /// L'isola con cui chi ospita entra nel suo server.
@@ -189,6 +192,7 @@ impl Default for Server {
             options: Options::default(),
             rules: Rules::default(),
             friends: Vec::new(),
+            names: Vec::new(),
             token: String::new(),
             island: String::new(),
             pack: None,
@@ -246,6 +250,9 @@ impl Server {
         }
         for f in &mut self.friends {
             f.name = clean_username(&f.name);
+            if f.allowed {
+                names::claim(&mut self.names, &f.name, &f.key);
+            }
         }
     }
 }
@@ -305,6 +312,7 @@ impl ServerStore {
             id,
             created: now_ms(),
             friends: Vec::new(),
+            names: Vec::new(),
             token: String::new(),
             addons: Vec::new(),
             last_on: None,

@@ -52,7 +52,7 @@ let serverStore = {
 const isOn = q.get('acceso');
 let live = { status: isOn ? 'on' : 'off', id: 's1', since: now - 42 * 6e4, players: isOn ? ['CR7', 'Ricky', 'Sofi', 'Teo'].slice(isOn === '2' ? 1 : 0) : [], knocks: [], link: isOn ? 'ready' : '', lag: 0, pregen: -1, problems: [], error: null };
 const setLive = (p) => emit('server', (live = { ...live, ...p }));
-if (q.get('bussa')) setTimeout(() => setLive({ knocks: [{ key: 'k9', name: 'Luca' }] }), 900);
+if (q.get('bussa')) setTimeout(() => setLive({ knocks: [q.get('bussa') === '2' ? { key: 'k9', name: 'Ricky', moved: true } : { key: 'k9', name: 'Luca', moved: false }] }), 900);
 const INVITE = { biome: 'plains', seed: 21, version: '26.3', host: 'CR7', name: 'Gli Esploratori' };
 const CARD = { ...INVITE, loader: 'fabric', loaderVersion: '', mods: Array.from({ length: 12 }, (_, i) => ({ file: `m${i}.jar`, url: 'x' })), pack: null, players: ['CR7', 'Ricky', 'Sofi', 'Teo'], maxPlayers: 10 };
 const findServer = (id) => serverStore.servers.find((s) => s.id === id);

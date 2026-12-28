@@ -6,6 +6,7 @@ use iroh::{EndpointAddr, EndpointId};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
@@ -46,6 +47,8 @@ pub struct Visits {
     state: Mutex<VisitState>,
     conn: Mutex<Option<Connection>>,
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// Occhiate in corso a server di amici.
+    peeks: AtomicUsize,
     /// Un link aperto prima che la pagina fosse pronta.
     pub opened: Mutex<Option<String>>,
 }
@@ -73,10 +76,18 @@ impl Visits {
             conn.close(0u32.into(), b"ciao");
         }
         self.change(app, |s| *s = VisitState::default());
+        self.rest(app);
+    }
+
+    /// Fra poco, se non serve più a nessuno, chiude il collegamento. Non subito:
+    /// chi preme "Riprova" ne ha bisogno un attimo dopo, e se lo vedrebbe togliere.
+    fn rest(&self, app: &tauri::AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            let servers = app.state::<Servers>();
-            servers.net.rest(!servers.is_off()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let (servers, visits) = (app.state::<Servers>(), app.state::<Visits>());
+            let trying = ["connecting", "waiting", "ready"].contains(&visits.state().status) || visits.peeks.load(Ordering::Relaxed) > 0;
+            servers.net.rest(!servers.is_off() || trying).await;
         });
     }
 }
@@ -142,6 +153,15 @@ async fn talk(app: &tauri::AppHandle, invite: &Invite) -> Result<(), Refusal> {
 
 /// Guarda se il server di un amico è acceso, senza disturbare nessuno.
 pub async fn peek(app: &tauri::AppHandle, code: &str) -> Result<Card, String> {
+    let visits = app.state::<Visits>();
+    visits.peeks.fetch_add(1, Ordering::Relaxed);
+    let card = look(app, code).await;
+    visits.peeks.fetch_sub(1, Ordering::Relaxed);
+    visits.rest(app);
+    card
+}
+
+async fn look(app: &tauri::AppHandle, code: &str) -> Result<Card, String> {
     let invite = Invite::parse(code)?;
     let off = |_| "spento".to_string();
     let conn = reach(app, &invite).await.map_err(|_| "spento".to_string())?;
@@ -150,9 +170,6 @@ pub async fn peek(app: &tauri::AppHandle, code: &str) -> Result<Card, String> {
     wire::send(&mut tx, &Hello { token: invite.token, name, peek: true }).await.map_err(off)?;
     let reply = tokio::time::timeout(Duration::from_secs(10), wire::receive::<_, Reply>(&mut rx)).await;
     conn.close(0u32.into(), b"ok");
-    let (servers, visits) = (app.state::<Servers>(), app.state::<Visits>());
-    let busy = !servers.is_off() || lock(&visits.conn).is_some();
-    servers.net.rest(busy).await;
     match reply {
         Ok(Ok(Reply::Welcome { card })) => Ok(*card),
         _ => Err("spento".to_string()),
@@ -204,6 +221,7 @@ pub async fn enter(app: tauri::AppHandle, trust: bool) -> Result<Profile, String
 pub async fn enter_own(app: tauri::AppHandle, id: String) -> Result<Profile, String> {
     let servers = app.state::<Servers>();
     let (server, port) = servers.open().filter(|(s, _)| s.id == id).ok_or("Il server non è ancora acceso")?;
+    super::run::own_name(&app, &id)?;
     let host = app.state::<Session>().store().settings.username.clone();
     let card = servers.card(&server, &host);
     let own = app.state::<Session>().profile(&server.island).ok();

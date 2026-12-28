@@ -29,7 +29,7 @@ Scheda **Server** → **Crea server** → **Accendi**. In circa mezzo minuto è 
 
 - **Che server**: normale (Paper), con i plugin, uguale a una tua isola (stessa versione e mod), oppure da un modpack di Modrinth. Chi vuole sceglie il programma: Vanilla, Paper, Purpur, Fabric, Quilt, Forge, NeoForge.
 - **Il link**: chi lo apre vede l'isola e il pulsante **Entra**. NovaCraft gli prepara versione e mod uguali e lo porta dentro, senza indirizzi da scrivere. Serve NovaCraft anche a lui: la pagina gli dice dove scaricarlo.
-- **Chi entra lo decidi tu**: la prima volta l'amico "bussa" e tu dici sì o no, dal launcher o scrivendo `si` nella chat del gioco. Un nome approvato vale solo da quel launcher: nessuno può spacciarsi per un altro.
+- **Chi entra lo decidi tu**: la prima volta l'amico "bussa" e tu dici sì o no, dal launcher o scrivendo `si` nella chat del gioco. Un nome approvato vale solo da quel launcher, anche dopo che l'amico lo ha cambiato: nessuno può prendersi il personaggio di un altro. Se un amico cambia computer, il launcher ti chiede se è davvero lui.
 - **Preset** (interruttori): approva chi entra, annulla i danni, anti-trucchi, meno lag, prepara il terreno, spegniti da solo, case e teletrasporti, chat vocale, skin, copie di sicurezza. Ogni tipo di server mostra solo quelli che funzionano lì.
 - **Mod e plugin** si aggiungono come nelle isole; le mod arrivano da sole anche agli amici. Quelle che non stanno su Modrinth passano dal computer di chi ospita, e l'amico deve dire di fidarsi.
 - **Copie del mondo** ogni giorno (le ultime 7), da ripristinare con un clic.

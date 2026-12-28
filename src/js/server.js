@@ -109,16 +109,18 @@ export async function listenServers() {
 
 const doors = new Map();
 
-function askKnock({ key, name }) {
+function askKnock({ key, name, moved }) {
   const img = h('img', { alt: '' });
   skinOf(name).then(({ face }) => (img.src = face));
   const answer = (yes) => () => {
     invoke('server_answer', { key, yes });
     close();
   };
-  const el = h('div.knock', { role: 'alertdialog', 'aria-label': `${name} vuole entrare` },
-    h('div.who', img, h('div', h('b', `${name} vuole entrare`), h('p', 'È la prima volta: lo conosci?'))),
-    h('div.row', button('Fallo entrare', { icon: 'check', kind: 'go', onclick: answer(true) }), button('No', { onclick: answer(false) })));
+  // Il nome è di un amico ma il computer è nuovo: avrà il suo personaggio, quindi va chiesto bene.
+  const title = moved ? `${name} da un altro computer?` : `${name} vuole entrare`;
+  const el = h('div.knock', { role: 'alertdialog', 'aria-label': title },
+    h('div.who', img, h('div', h('b', title), h('p', moved ? 'Prima chiediglielo: chi entra trova il suo personaggio con tutte le sue cose.' : 'È la prima volta: lo conosci?'))),
+    h('div.row', button(moved ? 'Sì, è lui' : 'Fallo entrare', { icon: 'check', kind: 'go', onclick: answer(true) }), button('No', { onclick: answer(false) })));
   const close = () => {
     doors.delete(key);
     el.remove();

@@ -15,7 +15,7 @@ use tauri::{Emitter, Manager};
 use super::link::Net;
 use super::store::{Server, ServerStore};
 use super::wire::{Card, Need};
-use super::{setup, software};
+use super::{names, setup, software};
 use crate::minecraft::downloader::{Progress, Reporter, Tracker};
 use crate::minecraft::session::{decode, explain, lock, LogBuffer, LogPage, Session, CANCELLED};
 use crate::minecraft::{content, modrinth};
@@ -32,6 +32,8 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 pub struct Knock {
     pub key: String,
     pub name: String,
+    /// Il nome è di un amico, ma arriva da un computer mai visto.
+    pub moved: bool,
 }
 
 /// Cosa sta succedendo, come lo vede la pagina.
@@ -206,6 +208,21 @@ async fn find_needs(server: &Server) -> Vec<Need> {
     out
 }
 
+/// Anche i nomi di chi ospita restano suoi, compresi quelli di prima: hanno tutti i comandi.
+/// Quello di un amico invece non lo può prendere, o gli darebbe i suoi poteri.
+pub fn own_name(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    let name = app.state::<Session>().store().settings.username.clone();
+    let servers = app.state::<Servers>();
+    let mut store = servers.store();
+    let server = store.get_mut(id)?;
+    let owners = names::owners(&server.names, &name);
+    if !owners.is_empty() && !owners.contains(&names::HOST) {
+        return Err(format!("Su questo server {} è un tuo amico: scegli un altro nome, in alto a destra", name));
+    }
+    names::claim(&mut server.names, &name, names::HOST);
+    store.save()
+}
+
 /// Accende un server: prepara tutto, lo avvia e resta a guardarlo.
 pub async fn start(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let servers = app.state::<Servers>();
@@ -213,6 +230,7 @@ pub async fn start(app: tauri::AppHandle, id: String) -> Result<(), String> {
     if !servers.store().eula {
         return Err("Prima servono le regole di Minecraft per i server".to_string());
     }
+    own_name(&app, &id)?;
     if server.version.is_empty() {
         return Err("Scegli prima una versione di Minecraft per questo server".to_string());
     }
@@ -312,6 +330,12 @@ fn launch(
     let (app, server) = (app.clone(), server.clone());
     thread::spawn(move || watch(app, server, readers));
     Ok(())
+}
+
+/// Per dare a qualcuno il personaggio di un altro un "ok" distratto non basta.
+fn says_yes(said: &str, moved: bool) -> bool {
+    let words: &[&str] = if moved { &["è lui", "é lui", "e lui", "e' lui", "è lei", "é lei", "e lei", "e' lei"] } else { &["si", "sì", "sí", "ok"] };
+    words.contains(&said.trim().to_lowercase().as_str())
 }
 
 // ---------- Capire cosa scrive il server ----------
@@ -423,7 +447,7 @@ fn react(app: &tauri::AppHandle, event: Event) {
         Event::Chat(who, said) => {
             let Some(knock) = servers.live().knocks.first().cloned() else { return };
             let host = app.state::<Session>().store().settings.username.clone();
-            let yes = ["si", "sì", "sí", "ok"].contains(&said.to_lowercase().as_str());
+            let yes = says_yes(said, knock.moved);
             if who == host && (yes || said.eq_ignore_ascii_case("no")) {
                 servers.net.answer(&knock.key, yes);
             }
@@ -647,6 +671,13 @@ mod tests {
         ] {
             assert!(matches!(understand(line), Some(Event::Chat("Teo", _))), "{}", line);
         }
+    }
+
+    #[test]
+    fn a_body_needs_a_clear_yes() {
+        assert!(says_yes("Sì", false) && says_yes("ok", false) && !says_yes("no", false));
+        assert!(says_yes("È lui", true) && says_yes(" e lei ", true));
+        assert!(!says_yes("si", true) && !says_yes("ok", true) && !says_yes("è lui", false));
     }
 
     #[test]

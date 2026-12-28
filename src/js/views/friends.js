@@ -22,7 +22,10 @@ export function openFriends(id) {
       const img = h('img', { alt: '' });
       skinOf(f.name).then(({ face }) => (img.src = face));
       const here = inside.includes(f.name);
-      return h('div.person', img, h('div', h('b', f.name), h('small', here ? 'È dentro adesso' : `È venuto ${ago(f.lastSeen)}`)),
+      // I nomi che ha usato qui restano suoi, anche quelli di prima.
+      const before = (s.names || []).filter((n) => n.key === f.key && n.name !== f.name).map((n) => n.name);
+      const twice = friends.some((o) => o !== f && o.name === f.name && o.lastSeen >= f.lastSeen);
+      return h('div.person', img, h('div', h('b', f.name), h('small', [here && !twice ? 'È dentro adesso' : `È venuto ${ago(f.lastSeen)}`, twice && 'altro computer', before.length && `suo anche ${before.join(', ')}`].filter(Boolean).join(', '))),
         here && button('Aiutante', { kind: 'small', title: 'Gli fai usare i comandi del server', onclick: () => helper(f) }),
         button('', { icon: 'trash', kind: 'bare', title: `Togli ${f.name}`, onclick: () => remove(f) }));
     }) : h('p.hint', 'Ancora nessuno. Manda il link: quando qualcuno bussa ti chiedo se farlo entrare.'));
@@ -33,7 +36,7 @@ export function openFriends(id) {
     await invoke('server_command', { text: `op ${f.name}` }).then(() => toast(`${f.name} ora può usare i comandi.`), failed('Non riuscito'));
   }
   async function remove(f) {
-    if (!(await confirm(`Togliere ${f.name}?`, 'Se è dentro esce subito. Se riprova, dovrà bussare di nuovo.', 'Togli', { danger: true }))) return;
+    if (!(await confirm(`Togliere ${f.name}?`, 'Se è dentro esce subito. Se riprova, dovrà bussare di nuovo. Il suo nome resta riservato: nessuno può prendersi il suo personaggio.', 'Togli', { danger: true }))) return;
     await invoke('server_forget_friend', { id, key: f.key }).then((s) => { put(s); draw(); }, failed('Non riuscito'));
   }
   async function renew() {

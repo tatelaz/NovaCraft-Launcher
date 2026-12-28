@@ -17,8 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use super::run::{Knock, Servers};
-use super::setup;
-use super::store::{random_hex, Friend};
+use super::store::{random_hex, Friend, Server};
+use super::{names, setup};
 use super::wire::{self, Entering, Hello, Refusal, Reply};
 use crate::minecraft::session::{lock, Session};
 use crate::store::{clean_username, now_ms};
@@ -152,18 +152,36 @@ pub async fn host(app: tauri::AppHandle) {
 /// Dopo un "no", per un po' non si può richiedere.
 const REFUSED_MS: u64 = 10 * 60 * 1000;
 
-/// Decide se chi bussa può entrare. `None` = bisogna chiederlo a chi ospita.
-pub fn decide(friends: &[Friend], approve: bool, host: &str, key: &str, name: &str) -> Option<Result<(), Refusal>> {
-    let same_name = |f: &&Friend| f.name.eq_ignore_ascii_case(name);
-    let taken = name.eq_ignore_ascii_case(host) || friends.iter().filter(same_name).any(|f| f.allowed && f.key != key);
-    if taken {
-        return Some(Err(Refusal::NameTaken));
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    In,
+    No(Refusal),
+    /// Va chiesto a chi ospita. `moved`: il nome è di un amico, ma il computer è nuovo.
+    Ask { moved: bool },
+}
+
+/// Decide se chi bussa può entrare. `inside` dice se il launcher con quella chiave è collegato adesso.
+pub fn decide(server: &Server, host: &str, key: &str, name: &str, inside: impl Fn(&str) -> bool) -> Verdict {
+    let owners = names::owners(&server.names, name);
+    if name.eq_ignore_ascii_case(host) || owners.contains(&names::HOST) {
+        return Verdict::No(Refusal::NameTaken);
     }
-    match friends.iter().find(|f| f.key == key) {
-        Some(f) if f.allowed => Some(Ok(())),
-        Some(f) if now_ms().saturating_sub(f.last_seen) < REFUSED_MS => Some(Err(Refusal::Refused)),
-        _ if !approve => Some(Ok(())),
-        _ => None,
+    let known = server.friends.iter().find(|f| f.key == key);
+    let friend = known.is_some_and(|f| f.allowed);
+    let just_refused = !friend && known.is_some_and(|f| now_ms().saturating_sub(f.last_seen) < REFUSED_MS);
+    if !owners.is_empty() && !owners.contains(&key) {
+        // Un amico che conosciamo già non può diventare un altro, e chi è dentro non può essere anche fuori.
+        return match () {
+            _ if friend || owners.iter().any(|k| inside(k)) => Verdict::No(Refusal::NameTaken),
+            _ if just_refused => Verdict::No(Refusal::Refused),
+            _ => Verdict::Ask { moved: true },
+        };
+    }
+    match () {
+        _ if friend => Verdict::In,
+        _ if just_refused => Verdict::No(Refusal::Refused),
+        _ if !server.options.approve => Verdict::In,
+        _ => Verdict::Ask { moved: false },
     }
 }
 
@@ -190,17 +208,25 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
         return refuse(&mut tx, Refusal::OldLink).await;
     }
     let host_name = app.state::<Session>().store().settings.username.clone();
-    let verdict = match decide(&server.friends, server.options.approve, &host_name, &key, &name) {
-        Some(v) => v,
-        None if hello.peek => Err(Refusal::Refused),
-        None => {
+    let inside = |k: &str| lock(&servers.net.guests).contains_key(k);
+    let mut same_person = false;
+    let verdict = match decide(&server, &host_name, &key, &name, inside) {
+        Verdict::In => Ok(()),
+        Verdict::No(why) => Err(why),
+        Verdict::Ask { .. } if hello.peek => Err(Refusal::Refused),
+        Verdict::Ask { moved } => {
             wire::send(&mut tx, &Reply::Wait).await?;
-            match ask_host(&app, &key, &name, &conn).await {
-                true => Ok(()),
-                false => {
-                    remember(&servers, &server.id, &key, &name, false);
+            match ask_host(&app, &key, &name, moved, &conn).await {
+                Some(true) => {
+                    same_person = moved;
+                    Ok(())
+                }
+                Some(false) => {
+                    remember(&servers, &server.id, &key, &name, false, false);
                     Err(Refusal::Refused)
                 }
+                // Se n'è andato o nessuno ha risposto: non è un no, può ribussare.
+                None => Err(Refusal::Refused),
             }
         }
     };
@@ -215,7 +241,7 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    remember(&servers, &server.id, &key, &name, true);
+    remember(&servers, &server.id, &key, &name, true, same_person);
     lock(&servers.net.guests).insert(key.clone(), conn.clone());
     let voice = tauri::async_runtime::spawn(voice_to_server(conn.clone(), VOICE_PORT));
     while let Ok((tx, rx)) = conn.accept_bi().await {
@@ -232,29 +258,34 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
 }
 
 /// "Luca vuole entrare": aspetta la risposta, senza bloccare gli altri.
-async fn ask_host(app: &tauri::AppHandle, key: &str, name: &str, conn: &Connection) -> bool {
+async fn ask_host(app: &tauri::AppHandle, key: &str, name: &str, moved: bool, conn: &Connection) -> Option<bool> {
     let servers = app.state::<Servers>();
     let (tx, rx) = tokio::sync::oneshot::channel();
     lock(&servers.net.waiting).insert(key.to_string(), tx);
-    let knock = Knock { key: key.to_string(), name: name.to_string() };
+    let knock = Knock { key: key.to_string(), name: name.to_string(), moved };
     servers.change(app, |l| {
         l.knocks.retain(|k| k.key != knock.key);
         l.knocks.push(knock);
     });
-    super::tray::someone_knocks(app, name);
+    super::tray::someone_knocks(app, name, moved);
     let answer = tokio::select! {
-        a = rx => a.unwrap_or(false),
-        _ = conn.closed() => false,
-        _ = tokio::time::sleep(KNOCK_LIMIT) => false,
+        a = rx => a.ok(),
+        _ = conn.closed() => None,
+        _ = tokio::time::sleep(KNOCK_LIMIT) => None,
     };
     lock(&servers.net.waiting).remove(key);
     servers.change(app, |l| l.knocks.retain(|k| k.key != key));
     answer
 }
 
-fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool) {
+fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool, same_person: bool) {
     let mut store = servers.store();
     if let Ok(s) = store.get_mut(id) {
+        if same_person {
+            names::same_person(&mut s.names, name, key);
+        } else if allowed {
+            names::claim(&mut s.names, name, key);
+        }
         s.friends.retain(|f| f.key != key);
         s.friends.push(Friend { key: key.into(), name: name.into(), allowed, last_seen: now_ms() });
     }
@@ -450,19 +481,39 @@ mod tests {
 
     #[test]
     fn who_can_enter() {
+        use super::names::Claim;
         let f = |key: &str, name: &str, allowed| Friend { key: key.into(), name: name.into(), allowed, last_seen: 0 };
-        let friends = [f("k1", "Ricky", true), f("k2", "Sofi", false)];
-        let ask = |key, name| decide(&friends, true, "CR7", key, name);
-        assert_eq!(ask("k1", "Ricky"), Some(Ok(())));
-        assert_eq!(ask("k1", "RickyNuovo"), Some(Ok(()))); // stesso launcher, nome cambiato
-        assert_eq!(ask("k9", "Luca"), None);
-        assert_eq!(ask("k2", "Sofi"), None); // rifiutata tempo fa: può richiedere
-        let just_refused = [Friend { last_seen: now_ms(), ..f("k2", "Sofi", false) }];
-        assert_eq!(decide(&just_refused, true, "CR7", "k2", "Sofi"), Some(Err(Refusal::Refused)));
-        // Nessuno entra col nome di un altro, nemmeno con quello di chi ospita
-        assert_eq!(ask("k9", "ricky"), Some(Err(Refusal::NameTaken)));
-        assert_eq!(ask("k1", "cr7"), Some(Err(Refusal::NameTaken)));
-        assert_eq!(decide(&friends, false, "CR7", "k9", "Luca"), Some(Ok(())));
-        assert_eq!(decide(&friends, false, "CR7", "k9", "CR7"), Some(Err(Refusal::NameTaken)));
+        let c = |name: &str, key: &str| Claim { name: name.into(), key: key.into() };
+        let mut server = Server {
+            friends: vec![f("k1", "Rick", true), f("k2", "Sofi", false), f("k3", "Teo", true)],
+            // Ricky ora si chiama Rick, e chi ospita prima si chiamava Leo
+            names: vec![c("Ricky", "k1"), c("Rick", "k1"), c("Teo", "k3"), c("Leo", names::HOST), c("CR7", names::HOST)],
+            ..Server::default()
+        };
+        let ask = |s: &Server, key, name| decide(s, "CR7", key, name, |k| k == "k3");
+        let taken = || Verdict::No(Refusal::NameTaken);
+        assert_eq!(ask(&server, "k1", "Rick"), Verdict::In);
+        assert_eq!(ask(&server, "k1", "Ricky"), Verdict::In); // torna al nome di prima
+        assert_eq!(ask(&server, "k1", "Nuovo"), Verdict::In);
+        assert_eq!(ask(&server, "k9", "Luca"), Verdict::Ask { moved: false });
+        assert_eq!(ask(&server, "k2", "Sofi"), Verdict::Ask { moved: false }); // rifiutata tempo fa
+        // Nessuno entra col nome di un altro, nemmeno se quell'altro l'ha cambiato
+        assert_eq!(ask(&server, "k3", "ricky"), taken());
+        assert_eq!(ask(&server, "k1", "teo"), taken());
+        for host in ["cr7", "Leo"] {
+            assert_eq!(ask(&server, "k1", host), taken());
+            assert_eq!(ask(&server, "k9", host), taken());
+        }
+        // Un computer mai visto col nome di un amico: decide chi ospita, ma non se l'amico è dentro
+        assert_eq!(ask(&server, "k9", "Ricky"), Verdict::Ask { moved: true });
+        assert_eq!(ask(&server, "k9", "Teo"), taken());
+        // Porta aperta a tutti: i nomi restano comunque protetti
+        server.options.approve = false;
+        assert_eq!(ask(&server, "k9", "Luca"), Verdict::In);
+        assert_eq!(ask(&server, "k9", "Rick"), Verdict::Ask { moved: true });
+        assert_eq!(ask(&server, "k9", "CR7"), taken());
+        server.friends[1].last_seen = now_ms();
+        assert_eq!(ask(&server, "k2", "Sofi"), Verdict::No(Refusal::Refused));
+        assert_eq!(ask(&server, "k2", "Rick"), Verdict::No(Refusal::Refused));
     }
 }
