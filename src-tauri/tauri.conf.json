@@ -34,6 +34,7 @@
   },
   "bundle": {
     "active": true,
+    "copyright": "NovaCraft",
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -46,6 +47,15 @@
       "webviewInstallMode": {
         "type": "embedBootstrapper",
         "silent": false
+      },
+      "nsis": {
+        "languages": ["Italian"],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "sidebarImage": "installer/lato.bmp",
+        "headerImage": "installer/testata.bmp",
+        "uninstallerHeaderImage": "installer/testata.bmp",
+        "installerHooks": "installer/ganci.nsh"
       }
     }
   },

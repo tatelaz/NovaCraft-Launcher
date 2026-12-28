@@ -33,7 +33,7 @@ if (-not $Versione) {
   if (-not $Versione) { $Versione = $proposta }
 }
 if ($Versione -notmatch '^\d+\.\d+\.\d+$') { Basta 'La versione deve essere tipo 1.2.0' }
-if ($uscita -and ([version]$Versione -le [version]$uscita.TrimStart('v'))) { Basta "La $Versione non e' piu' nuova della $uscita gia' pubblicata: i launcher non la vedrebbero." }
+if (-not $SoloProva -and $uscita -and ([version]$Versione -le [version]$uscita.TrimStart('v'))) { Basta "La $Versione non e' piu' nuova della $uscita gia' pubblicata: i launcher non la vedrebbero." }
 
 # 2. Novita' da raccontare
 if (-not $Novita) {
