@@ -21,7 +21,7 @@ import { serverPreset } from './views/preset.js';
 import { serverHome } from './views/server.js';
 import { serverFromModpack } from './views/serverform.js';
 import { gameConsole, settings } from './views/settings.js';
-import { closeSheet, sheetOpen } from './views/sheet.js';
+import { closeAllSheets, closeSheet, sheetOpen } from './views/sheet.js';
 import { visitPage } from './views/visit.js';
 import { watchTroubles } from './views/feedback.js';
 import { worlds } from './views/worlds.js';
@@ -49,16 +49,35 @@ const WITH_ISLAND = ['home', 'server', 'visit'];
 const TAB = { 'mods-installed': 'mods', modpacks: 'mods', console: 'settings', 'server-preset': 'server', 'server-mods': 'server', 'server-modpacks': 'server', 'server-console': 'server', visit: 'home' };
 let route = null;
 let leave = null;
+let look = () => null;
+
+/**
+ * Di chi sono l'isola e il cielo di una pagina: del server nelle sue, dell'isola
+ * scelta nelle altre. Le impostazioni non parlano di nessuna: resta quella di prima.
+ */
+function lookOf(name, to) {
+  if (name === 'server-modpacks') return () => to.draft || activeServer();
+  if (name.startsWith('server-')) return activeServer;
+  // La pagina del server e quella dell'invito mostrano da sole la loro.
+  return ['server', 'visit', 'settings', 'console'].includes(name) ? () => null : active;
+}
+
+function showLook() {
+  const it = !sheetOpen() && look(); // nei pannelli comanda l'anteprima
+  if (it) scene.show(it);
+}
 
 function go(to) {
   const name = to.name || to;
   if (name === route && ['home', 'server'].includes(name)) return;
-  if (!['home', 'server'].includes(name)) closeSheet();
+  closeAllSheets();
   leave?.();
   page.replaceChildren();
   route = name;
   document.body.dataset.route = name;
   scene.setHome(WITH_ISLAND.includes(name));
+  look = lookOf(name, to);
+  showLook();
   leave = ROUTES[name](page, to);
   for (const b of document.querySelectorAll('#bar [data-go]')) {
     if (b.dataset.go === (TAB[name] || name)) b.setAttribute('aria-current', 'page');
@@ -67,7 +86,7 @@ function go(to) {
 }
 
 function drawBar() {
-  const tab = (id, label) => h('button', { type: 'button', 'data-go': id, onclick: () => { closeSheet(); go(id); } }, label);
+  const tab = (id, label) => h('button', { type: 'button', 'data-go': id, onclick: () => { closeAllSheets(); go(id); } }, label);
   const head = h('img', { alt: '' });
   const name = h('b');
   const me = h('button.me', { type: 'button', title: 'Nome e skin', onclick: () => (sheetOpen() && scene.view === 'player' ? closeSheet() : openPlayer()) }, head, name);
@@ -221,7 +240,8 @@ async function start() {
   scene.setSky(state.settings.sky);
   scene.onPhase = () => emit('phase');
   scene.onPlayerClick = openPlayer;
-  on('active', () => route === 'home' && scene.show(active()));
+  on('active', showLook);
+  on('sheet', showLook);
   on('active', syncScene);
   on('settings', (patch) => {
     if ('sky' in patch) scene.setSky(patch.sky);

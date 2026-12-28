@@ -52,7 +52,6 @@ export function openIsland(profile) {
   const draft = profile
     ? { ...profile }
     : { name: '', biome: unused || BIOME_IDS[Math.floor(Math.random() * BIOME_IDS.length)], seed: 1 + Math.floor(Math.random() * 9999), version: latestRelease(), loader: 'vanilla', ramMb: 0 };
-  let saved = false;
   const preview = () => scene.show({ ...draft });
 
   const look = lookPicker(draft, preview);
@@ -101,7 +100,6 @@ export function openIsland(profile) {
   const patch = () => ({ name: draft.name.trim() || BIOMES[draft.biome].name, biome: draft.biome, seed: draft.seed, version: draft.version, loader: draft.loader, loaderVersion: draft.loaderVersion || '', ramMb: draft.ramMb });
 
   async function save() {
-    saved = true;
     try {
       if (isNew) {
         const made = await invoke('create_profile', { draft: patch() });
@@ -113,9 +111,8 @@ export function openIsland(profile) {
       } else {
         await updateProfile(profile.id, patch());
       }
-      closeSheet();
+      shut();
     } catch (e) {
-      saved = false;
       failed('Isola non salvata')(e);
     }
   }
@@ -125,8 +122,7 @@ export function openIsland(profile) {
     if (!ok) return;
     try {
       const gone = await invoke('remove_profile', { id: profile.id });
-      saved = true;
-      closeSheet();
+      shut();
       await reloadStore();
       toast(`${gone.name} non c’è più.`, { action: { label: 'Annulla', run: () => invoke('restore_profile', { profile: gone }).then(reloadStore).catch(failed('Isola non ripristinata')) } });
     } catch (e) {
@@ -148,7 +144,7 @@ export function openIsland(profile) {
     } }),
     profile.id !== 'default' && button('Togli isola', { icon: 'trash', kind: 'small', onclick: remove }));
 
-  openSheet(isNew ? 'Nuova isola' : 'Modifica isola', {
+  const shut = openSheet(isNew ? 'Nuova isola' : 'Modifica isola', {
     body: [
       isNew && h('button.tip', { type: 'button', onclick: () => { closeSheet(); emit('go', 'modpacks'); } }, h('span', h('b', 'Vuoi un modpack?'), ' Scegline uno e ti preparo l’isola con tutto dentro.'), ico('right')),
       field('Nome', name),
@@ -161,7 +157,6 @@ export function openIsland(profile) {
     footer: [button('Annulla', { onclick: closeSheet }), button(isNew ? 'Crea isola' : 'Salva', { kind: 'go', onclick: save })],
     close: () => {
       picker.off();
-      if (!saved) scene.show(active());
     },
   });
   preview();

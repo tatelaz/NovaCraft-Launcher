@@ -94,15 +94,19 @@ class Scene {
   /** Mostra l'isola di un profilo. Cambiandola, il giocatore salta e il mondo gli cambia sotto i piedi. */
   show(profile, { instant = false } = {}) {
     const same = this.profile && this.profile.biome === profile.biome && this.profile.seed === profile.seed;
-    this.profile = profile;
+    // Una copia: se l'originale cambiasse, il confronto qui sopra non se ne accorgerebbe.
+    this.profile = { biome: profile.biome, seed: profile.seed };
     if (same || !this.engine) return this.refreshPhase();
-    if (instant || !this.engine.baked) {
-      this.refreshPhase();
-      this.engine.setIsland(profile.biome, profile.seed);
-      this.wake();
-      return;
-    }
+    if (instant || !this.engine.baked || !this.home) return this.#land();
     this.swap = { t: performance.now(), done: false };
+    this.wake();
+  }
+
+  /** Isola e cielo nuovi subito, senza salto: serve quando nessuno sta guardando l'isola. */
+  #land() {
+    this.swap = null;
+    this.refreshPhase();
+    this.engine.setIsland(this.profile.biome, this.profile.seed);
     this.wake();
   }
 
@@ -134,6 +138,8 @@ class Scene {
     this.home = home;
     this.canvas.classList.toggle('away', !home);
     this.tags.hidden = !home;
+    // Un salto a metà resterebbe in sospeso, e il cielo cambierebbe da solo più tardi.
+    if (!home && this.swap && !this.swap.done) this.#land();
     this.wake();
   }
 

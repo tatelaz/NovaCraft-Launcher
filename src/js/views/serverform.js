@@ -63,7 +63,6 @@ export function newServer() {
   let kind = 'plain';
   let island = state.profiles.find((p) => p.id === state.active && !p.hidden) || state.profiles[0];
   let world = null;
-  let saved = false;
   let offered = [];
   const preview = () => scene.show({ biome: draft.biome, seed: draft.seed });
 
@@ -116,8 +115,6 @@ export function newServer() {
     // "Normale" resta il gioco di sempre: niente comandi in più.
     full.options = kind === 'plain' ? { homes: false } : {};
     if (kind === 'modpack') {
-      saved = true;
-      closeSheet();
       emit('go', { name: 'server-modpacks', draft: full });
       return;
     }
@@ -126,9 +123,8 @@ export function newServer() {
     try {
       const origin = kind === 'island' ? { kind: 'island', island: island.id } : { kind: 'new' };
       const made = await invoke('server_create', { draft: full, origin, world: worldChoice === 'copy' && world ? { island: world.island, folder: world.folder } : null });
-      saved = true;
       await reloadServers();
-      closeSheet();
+      shut();
       toast(`${made.name} è pronto: premi Accendi.`);
     } catch (e) {
       make.disabled = false;
@@ -137,12 +133,11 @@ export function newServer() {
     }
   }
 
-  openSheet('Nuovo server', {
+  const shut = openSheet('Nuovo server', {
     body: [field('Nome', name), h('div.field', h('span.label', 'Che server vuoi?'), kinds, advanced), extra, h('div.field', h('span.label', 'Mondo'), worldMode, worldBox), lookPicker(draft, preview), busy],
     footer: [footer],
     close: () => {
       picker.off();
-      if (!saved) emit('servers');
     },
   }, 'server');
   drawKind();
@@ -155,7 +150,7 @@ export async function serverFromModpack(draft, hit) {
   emit('go', 'server');
   const text = h('p.hint', 'Un attimo…');
   const bar = h('i');
-  openSheet(draft.name, {
+  const shut = openSheet(draft.name, {
     body: [h('p', `Preparo ${hit.title}: scarico le mod e separo quelle del server da quelle di chi gioca.`), h('div.thin', bar), text],
     footer: [button('Annulla', { onclick: () => invoke('cancel') })],
     close: () => off(),
@@ -172,13 +167,12 @@ export async function serverFromModpack(draft, hit) {
   } catch (e) {
     if (e !== 'annullato') failed('Server non creato')(e);
   }
-  closeSheet();
+  shut();
 }
 
 export function editServer(server) {
   const draft = { ...server };
   const live = isLive(server);
-  let saved = false;
   const preview = () => scene.show({ biome: draft.biome, seed: draft.seed });
   const name = h('input', { type: 'text', maxLength: 32, value: draft.name, spellcheck: false, autocomplete: 'off' });
   const software = softwarePicker(draft);
@@ -196,8 +190,7 @@ export function editServer(server) {
         await invoke('server_backup', { id: server.id });
       }
       await updateServer(server.id, patch);
-      saved = true;
-      closeSheet();
+      shut();
       if (live) toast('Fatto. La memoria cambia alla prossima accensione.');
     } catch (e) {
       failed('Server non salvato')(e);
@@ -208,8 +201,7 @@ export function editServer(server) {
     if (!(await confirm(`Eliminare ${server.name}?`, 'Il server va nel cestino di NovaCraft col suo mondo: hai 30 giorni per ripensarci.', 'Elimina server', { danger: true }))) return;
     try {
       const removed = await invoke('server_remove', { id: server.id });
-      saved = true;
-      closeSheet();
+      shut();
       await reloadServers();
       toast(`${server.name} non c’è più.`, { action: { label: 'Annulla', run: () => invoke('server_restore', { removed }).then(reloadServers).catch(failed('Server non ripristinato')) } });
     } catch (e) {
@@ -217,7 +209,7 @@ export function editServer(server) {
     }
   }
 
-  openSheet('Modifica server', {
+  const shut = openSheet('Modifica server', {
     body: [
       field('Nome', name),
       lookPicker(draft, preview),
@@ -230,7 +222,6 @@ export function editServer(server) {
     footer: [button('Annulla', { onclick: closeSheet }), button('Salva', { kind: 'go', onclick: save })],
     close: () => {
       picker.off();
-      if (!saved) emit('servers');
     },
   }, 'server');
   preview();

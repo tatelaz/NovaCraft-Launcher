@@ -1,6 +1,6 @@
 [package]
 name = "novacraft-launcher"
-version = "1.0.1"
+version = "1.0.2"
 description = "NovaCraft Launcher - ogni profilo è un'isola"
 authors = ["NovaCraft Team"]
 edition = "2021"

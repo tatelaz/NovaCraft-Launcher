@@ -5,7 +5,7 @@ import { scene } from '../scene.js';
 import { emit, on, saveSettings, state } from '../state.js';
 import { button, failed, h, toast } from '../ui/dom.js';
 import { defaultSkin, face, isSlim, loadImage, toCanvas } from '../world/skin.js';
-import { field, openSheet } from './sheet.js';
+import { field, openOver } from './sheet.js';
 
 const faces = new Map();
 let current = { custom: false };
@@ -121,7 +121,10 @@ export function openPlayer() {
   });
 
   const recentField = h('div.field', h('span.label', 'Usati di recente'), recent);
-  openSheet('Il tuo personaggio', {
+  // Si vede solo dove c'è l'isola; se ci siamo già, si resta su quella che c'è.
+  const { route } = document.body.dataset;
+  if (!['home', 'server', 'visit'].includes(route)) emit('go', route?.startsWith('server') ? 'server' : 'home');
+  openOver('Il tuo personaggio', {
     body: [
       field('Nome', input, h('p.hint', 'Lettere, numeri e trattino basso, al massimo 16.')),
       recentField,

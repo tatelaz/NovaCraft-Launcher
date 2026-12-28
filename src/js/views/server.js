@@ -3,10 +3,11 @@
 import { invoke } from '../api.js';
 import { scene, thumbInto } from '../scene.js';
 import { activeServer, askInvite, closeOldDoors, hasAddons, hasPlugins, hidePeople, isLive, selectServer, servers, showPeople, softwareName, startServer, stopServer } from '../server.js';
-import { active, emit, on, reloadStore, state } from '../state.js';
+import { emit, on, reloadStore, state } from '../state.js';
 import { button, bytes, duration, failed, fill, h, ico, toast } from '../ui/dom.js';
 import { openFriends } from './friends.js';
 import { editServer, newServer } from './serverform.js';
+import { sheetOpen } from './sheet.js';
 
 export function serverHome(page) {
   const hero = h('div.hero');
@@ -22,7 +23,7 @@ export function serverHome(page) {
     live = null;
     const s = current();
     if (!s) return drawEmpty();
-    scene.show({ biome: s.biome, seed: s.seed });
+    if (!sheetOpen()) scene.show(s); // nei pannelli comanda l'anteprima
     const title = h('h1.isle', { class: s.name.length > 8 ? 'long' : '' }, s.name);
     const what = h('span');
     const on_ = isLive(s) && servers.live.status === 'on';
@@ -41,7 +42,7 @@ export function serverHome(page) {
 
   function drawEmpty() {
     hidePeople();
-    scene.show({ biome: 'cherry', seed: 21 });
+    if (!sheetOpen()) scene.show({ biome: 'cherry', seed: 21 });
     fill(hero,
       h('h1.isle.long', 'Un server per voi'),
       h('p.what', { style: { 'margin-top': '20px', 'max-width': '420px' } }, 'Lo crei in un minuto, mandi un link agli amici e siete dentro. È gratis e non devi toccare il router: gira sul tuo computer.'),
@@ -159,6 +160,7 @@ export function serverHome(page) {
   const all = () => (draw(), drawDock());
   const off = [
     on('servers', all),
+    on('sheet', draw),
     on('phase', drawDock),
     on('game', draw),
     on('server-progress', drawProgress),
@@ -179,7 +181,6 @@ export function serverHome(page) {
     off.forEach((f) => f());
     scene.setBuild(null);
     hidePeople();
-    scene.show(active());
   };
 }
 

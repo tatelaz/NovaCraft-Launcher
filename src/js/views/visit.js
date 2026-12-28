@@ -71,6 +71,5 @@ export function visitPage(page) {
   return () => {
     off();
     hidePeople();
-    scene.show(active());
   };
 }
