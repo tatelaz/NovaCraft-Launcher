@@ -213,9 +213,16 @@ pub fn is_inside(relative: &str) -> bool {
         && Path::new(&clean).components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// Lo stesso percorso con le sole barre del sistema. Le isole sono salvate come
+/// `instances/isola_…`: Explorer scambia quella `/` per un'opzione e apre Documenti.
+fn plain_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Open a folder in the OS file manager (Explorer / Finder / file manager).
 pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
     let _ = std::fs::create_dir_all(path);
+    let path = plain_path(path);
 
     #[cfg(windows)]
     let program = "explorer";
@@ -305,6 +312,13 @@ fn java_executable() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_only_backslashes() {
+        let island = Path::new(r"C:\Users\Tu\NovaCraft").join("instances/isola_1").join("mods");
+        assert_eq!(plain_path(&island).to_string_lossy(), r"C:\Users\Tu\NovaCraft\instances\isola_1\mods");
+    }
 
     #[test]
     fn offline_uuid_matches_minecraft() {
