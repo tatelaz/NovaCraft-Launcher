@@ -227,21 +227,35 @@ where
     result
 }
 
+/// Il server in cui entrare subito: la sua porta su questo computer e le skin di chi ci gioca.
+pub struct Join {
+    pub port: u16,
+    pub skins: Vec<(String, Vec<u8>)>,
+}
+
 /// Il pulsante "Gioca": prepara, avvia e resta a guardare.
 pub async fn play(
     app: tauri::AppHandle,
     profile_id: String,
     world: Option<String>,
-    join: Option<u16>,
+    join: Option<Join>,
 ) -> Result<(), String> {
     let session = app.state::<Session>();
     let profile = session.profile(&profile_id)?;
-    let ready = with_progress(&app, &profile_id, |t| {
-        let profile = profile.clone();
-        async move { install::prepare(&profile, &t, false).await }
+    let (ready, mine) = with_progress(&app, &profile_id, |t| {
+        let (profile, session) = (profile.clone(), &session);
+        async move {
+            let ready = install::prepare(&profile, &t, false).await?;
+            // Il nome si legge solo adesso: durante un download lungo si può cambiare.
+            let username = session.store().settings.username.clone();
+            let skin = files::skin_png(&username).await;
+            Ok((ready, skin.map(|(png, _)| (username, png))))
+        }
     })
     .await?;
-    if let Err(e) = start(&app, profile, ready, world, join) {
+    let (port, others) = join.map_or((None, Vec::new()), |j| (Some(j.port), j.skins));
+    let skins: Vec<_> = mine.into_iter().chain(others).collect();
+    if let Err(e) = start(&app, profile, ready, &skins, world, port) {
         session.idle(&app);
         return Err(e);
     }
@@ -265,6 +279,7 @@ fn start(
     app: &tauri::AppHandle,
     profile: Profile,
     ready: Ready,
+    skins: &[(String, Vec<u8>)],
     world: Option<String>,
     join: Option<u16>,
 ) -> Result<(), String> {
@@ -283,11 +298,8 @@ fn start(
         (store.settings.username.clone(), store.settings.free_on_play)
     };
 
-    // La skin personalizzata diventa visibile in gioco con un pacchetto risorse.
-    let skin = files::custom_skin_path(&username);
-    if let Err(e) = skinpack::apply(&game_dir, skin.exists().then_some(skin.as_path()), ready.vanilla.is_legacy()) {
-        session.note(format!("Skin personalizzata non applicata: {}", e));
-    }
+    // Le skin diventano visibili in gioco con un pacchetto risorse.
+    let worn = skinpack::apply(&game_dir, &ready.vanilla.client_jar(&base), skins, ready.vanilla.is_legacy());
 
     let mods = if profile.is_modded() { modrinth::count_enabled_mods(&game_dir) } else { 0 };
     let ram_mb = match profile.ram_mb {
@@ -317,6 +329,10 @@ fn start(
         ram_mb,
         username
     ));
+
+    if let Err(e) = worn {
+        session.note(format!("Skin non applicata: {}", e));
+    }
 
     let started_at = SystemTime::now();
     let mut child = Command::new(&ready.java)

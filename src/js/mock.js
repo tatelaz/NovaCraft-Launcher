@@ -58,7 +58,7 @@ const CARD = { ...INVITE, loader: 'fabric', loaderVersion: '', mods: Array.from(
 const findServer = (id) => serverStore.servers.find((s) => s.id === id);
 
 const run = {
-  server_boot: () => ({ store: structuredClone(serverStore), live, progress: { phase: 'check', done: 0, total: 0, speed: 0 }, options: { paper: Object.keys(OPTIONS), purpur: Object.keys(OPTIONS), fabric: Object.keys(OPTIONS), quilt: Object.keys(OPTIONS), vanilla: ['approve', 'smooth', 'autoStop', 'backups'], forge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'backups'], neoforge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'skins', 'backups'] }, visit: { status: '', code: '', card: null, why: '', strangers: [] }, opened: q.get('invito') ? 'x' : null }),
+  server_boot: () => ({ store: structuredClone(serverStore), live, progress: { phase: 'check', done: 0, total: 0, speed: 0 }, options: { paper: Object.keys(OPTIONS), purpur: Object.keys(OPTIONS), fabric: Object.keys(OPTIONS), quilt: Object.keys(OPTIONS), vanilla: ['approve', 'smooth', 'autoStop', 'skins', 'backups'], forge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'backups'], neoforge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'skins', 'backups'] }, visit: { status: '', code: '', card: null, why: '', strangers: [] }, opened: q.get('invito') ? 'x' : null }),
   server_accept_rules: () => void (serverStore.eula = true),
   softwares_available: async ({ version }) => (await wait(300), { paper: true, vanilla: true, purpur: !version.startsWith('1.8'), fabric: !version.startsWith('1.8'), quilt: !version.startsWith('1.8'), forge: true, neoforge: /^(1\.2|2)/.test(version) }),
   server_create: async ({ draft }) => {

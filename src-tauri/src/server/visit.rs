@@ -16,10 +16,10 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use super::invite::Invite;
 use super::link::VOICE_PORT;
 use super::run::Servers;
-use super::setup;
+use super::{setup, skins};
 use super::wire::{self, Card, Hello, Need, Refusal, Reply};
 use crate::minecraft::downloader::{self, file_sha1, DownloadItem, TempFile, Tracker};
-use crate::minecraft::session::{self, lock, Session};
+use crate::minecraft::session::{self, lock, Join, Session};
 use crate::minecraft::{content, modpack};
 use crate::store::Profile;
 use crate::utils;
@@ -46,6 +46,8 @@ pub struct VisitState {
 pub struct Visits {
     state: Mutex<VisitState>,
     conn: Mutex<Option<Connection>>,
+    /// Le skin di chi gioca nel server che ci ha aperto.
+    skins: Mutex<Vec<skins::Worn>>,
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     /// Occhiate in corso a server di amici.
     peeks: AtomicUsize,
@@ -127,10 +129,12 @@ pub fn knock(app: &tauri::AppHandle, code: &str) -> Result<Invite, String> {
 
 async fn talk(app: &tauri::AppHandle, invite: &Invite) -> Result<(), Refusal> {
     let visits = app.state::<Visits>();
-    let conn = reach(app, invite).await?;
-    let (mut tx, mut rx) = conn.open_bi().await.map_err(|_| Refusal::Off)?;
     let name = app.state::<Session>().store().settings.username.clone();
-    wire::send(&mut tx, &Hello { token: invite.token, name, peek: false }).await.map_err(|_| Refusal::Off)?;
+    let (conn, skin) = tokio::join!(reach(app, invite), skins::mine(&name));
+    let conn = conn?;
+    let (skin, custom) = skin.map_or((None, false), |(s, c)| (Some(s), c));
+    let (mut tx, mut rx) = conn.open_bi().await.map_err(|_| Refusal::Off)?;
+    wire::send(&mut tx, &Hello { token: invite.token, name, peek: false, skin, custom }).await.map_err(|_| Refusal::Off)?;
     loop {
         match wire::receive::<_, Reply>(&mut rx).await.map_err(|_| Refusal::Off)? {
             Reply::Wait => visits.change(app, |s| s.status = "waiting"),
@@ -138,7 +142,8 @@ async fn talk(app: &tauri::AppHandle, invite: &Invite) -> Result<(), Refusal> {
                 conn.close(0u32.into(), b"ok");
                 return Err(why);
             }
-            Reply::Welcome { card } => {
+            Reply::Welcome { card, skins } => {
+                *lock(&visits.skins) = skins::unpack(skins);
                 *lock(&visits.conn) = Some(conn);
                 visits.change(app, |s| {
                     s.status = "ready";
@@ -167,11 +172,11 @@ async fn look(app: &tauri::AppHandle, code: &str) -> Result<Card, String> {
     let conn = reach(app, &invite).await.map_err(|_| "spento".to_string())?;
     let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
     let name = app.state::<Session>().store().settings.username.clone();
-    wire::send(&mut tx, &Hello { token: invite.token, name, peek: true }).await.map_err(off)?;
+    wire::send(&mut tx, &Hello { token: invite.token, name, peek: true, skin: None, custom: false }).await.map_err(off)?;
     let reply = tokio::time::timeout(Duration::from_secs(10), wire::receive::<_, Reply>(&mut rx)).await;
     conn.close(0u32.into(), b"ok");
     match reply {
-        Ok(Ok(Reply::Welcome { card })) => Ok(*card),
+        Ok(Ok(Reply::Welcome { card, .. })) => Ok(*card),
         _ => Err("spento".to_string()),
     }
 }
@@ -201,7 +206,8 @@ pub async fn enter(app: tauri::AppHandle, trust: bool) -> Result<Profile, String
     // Se la porta è già presa (il server è su questo stesso computer) la voce va da sola.
     let ear = UdpSocket::bind(("127.0.0.1", VOICE_PORT)).await;
     let voice = ear.ok().map(|ear| tauri::async_runtime::spawn(voice_to_friend(conn.clone(), ear)));
-    let played = session::play(app.clone(), profile.id.clone(), None, Some(port)).await;
+    let join = Join { port, skins: lock(&visits.skins).clone() };
+    let played = session::play(app.clone(), profile.id.clone(), None, Some(join)).await;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         // Finché si gioca il collegamento resta su, anche senza finestra.
@@ -239,7 +245,9 @@ pub async fn enter_own(app: tauri::AppHandle, id: String) -> Result<Profile, Str
         }
     };
     fill_island(&app, &profile, &card, Source::Local(server.path())).await?;
-    session::play(app.clone(), profile.id.clone(), None, Some(port)).await?;
+    // Riletto adesso: intanto può essere entrato qualcuno di nuovo.
+    let join = Join { port, skins: skins::friends(&servers.server(&id)?) };
+    session::play(app.clone(), profile.id.clone(), None, Some(join)).await?;
     Ok(profile)
 }
 

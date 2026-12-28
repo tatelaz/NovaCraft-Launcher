@@ -100,6 +100,11 @@ impl VersionJson {
         serde_json::from_str(&data).map_err(|e| format!("File della versione {} non valido: {}", id, e))
     }
 
+    /// Il file del gioco vero e proprio.
+    pub fn client_jar(&self, base_dir: &Path) -> PathBuf {
+        base_dir.join("versions").join(&self.id).join(format!("{}.jar", self.id))
+    }
+
     /// Prima della 1.13 gli argomenti avevano un altro formato.
     pub fn is_legacy(&self) -> bool {
         self.arguments.is_none()
@@ -165,7 +170,7 @@ pub fn build_command(spec: &LaunchSpec) -> Result<Vec<String>, String> {
     let assets_dir = base_dir.join("assets");
     let libraries_dir = base_dir.join("libraries");
 
-    let client_jar = version_dir.join(format!("{}.jar", vanilla.id));
+    let client_jar = vanilla.client_jar(base_dir);
     if !client_jar.exists() {
         return Err(format!("Il file del gioco {} non è stato scaricato", vanilla.id));
     }

@@ -20,6 +20,12 @@ pub struct Hello {
     /// Vuole solo sapere se è acceso: niente domande a chi ospita.
     #[serde(default)]
     pub peek: bool,
+    /// La sua skin, per farla vedere agli altri.
+    #[serde(default)]
+    pub skin: Option<String>,
+    /// L'ha caricata a mano: non è quella dell'account con quel nome.
+    #[serde(default)]
+    pub custom: bool,
 }
 
 /// Un file che serve anche a chi entra.
@@ -56,7 +62,12 @@ pub struct Card {
 pub enum Reply {
     /// Sto chiedendo il permesso a chi ospita.
     Wait,
-    Welcome { card: Box<Card> },
+    Welcome {
+        card: Box<Card>,
+        /// Le skin di chi gioca lì.
+        #[serde(default)]
+        skins: Vec<super::skins::Sent>,
+    },
     No { why: Refusal },
 }
 
@@ -221,9 +232,14 @@ pub mod tests {
         tauri::async_runtime::block_on(async {
             let (mut a, mut b) = tokio::io::duplex(64);
             let card = Card { name: "Prova".into(), players: vec!["Ricky".into()], ..Card::default() };
-            let sent = Reply::Welcome { card: Box::new(card) };
+            let sent = Reply::Welcome { card: Box::new(card), skins: vec![("Ricky".into(), "x".into())] };
             let (_, got) = tokio::join!(send(&mut a, &sent), receive::<_, Reply>(&mut b));
-            assert!(matches!(got.unwrap(), Reply::Welcome { card } if card.players == ["Ricky"]));
+            assert!(matches!(got.unwrap(), Reply::Welcome { card, skins } if card.players == ["Ricky"] && skins.len() == 1));
+            // Un launcher di prima, che le skin non le manda
+            let old: Hello = serde_json::from_str(r#"{"token":[1,2,3,4,5,6,7,8],"name":"Ricky"}"#).unwrap();
+            assert!(old.skin.is_none());
+            let old: Reply = serde_json::from_str(r#"{"kind":"welcome","card":{"name":"Prova"}}"#).unwrap();
+            assert!(matches!(old, Reply::Welcome { skins, .. } if skins.is_empty()));
             // Una lunghezza assurda viene rifiutata, non riservata in memoria
             a.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
             assert!(receive::<_, Reply>(&mut b).await.is_err());

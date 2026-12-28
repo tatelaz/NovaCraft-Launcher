@@ -141,6 +141,8 @@ pub struct Friend {
     pub name: String,
     pub allowed: bool,
     pub last_seen: u64,
+    /// Porta una skin caricata a mano.
+    pub custom: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

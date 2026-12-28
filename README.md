@@ -13,7 +13,7 @@ Backend in Rust con **Tauri v2**, interfaccia in HTML/CSS/JavaScript senza frame
 - **Mod, shader, texture e modpack** da Modrinth, con dipendenze, aggiornamenti e raccolte pronte ("Più fluido", "Più bello", "Più comodo"). La ricerca mostra solo ciò che funziona su quell'isola; se non ha ancora un tipo di mod, lo decide la prima che aggiungi.
 - **Trascina e rilascia**: mod, shader, texture, mondi in zip, modpack `.mrpack` e skin finiscono al posto giusto da soli.
 - **Mondi**: elenco con dettagli e copie di sicurezza in un clic. **Foto**: galleria degli screenshot.
-- **Skin** personalizzata, visibile nel launcher e in gioco (in giocatore singolo).
+- **Skin** dell'account col nome scelto oppure caricata da te (PNG, ma vanno bene anche JPEG e WebP), visibile nel launcher e in gioco.
 - Se il gioco va in crash, spiega la causa in parole semplici.
 - **Server per gli amici in un clic**, gratis e senza toccare il router ([come funziona](#i-server)).
 - **Segnalazioni dal launcher**: in Impostazioni o nella finestra di un crash, senza account e senza aprire siti ([cosa viene inviato](#segnalazioni)).
@@ -38,6 +38,7 @@ Cose da sapere:
 
 - Il server gira **sul tuo computer**: è acceso finché lo è lui. Uno alla volta. Se chiudi la finestra resta acceso vicino all'orologio.
 - Il collegamento è diretto e cifrato ([iroh](https://www.iroh.computer/), gratis e senza account). Quando le due reti non si lasciano collegare passa da un ripetitore pubblico: funziona, ma più lento.
+- Le **skin** se le scambiano i launcher quando si entra, anche quelle caricate a mano: non serve un account né una mod. Chi arriva per la prima volta mentre stai già giocando lo vedi con la sua dal tuo prossimo ingresso (subito, se il server ha l'aggiunta per le skin e il nome è di un account).
 - Il server ascolta solo su `127.0.0.1`: da internet non si vede e non si aprono porte.
 
 La paginetta del link è in `docs/` (GitHub Pages). L'invito sta dopo il `#`, che il browser non manda a nessun sito.

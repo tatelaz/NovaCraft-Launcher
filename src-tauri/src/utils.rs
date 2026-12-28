@@ -25,6 +25,12 @@ pub fn offline_uuid(username: &str) -> String {
     )
 }
 
+/// `UUID.hashCode()` of Java, from which the game picks the default character.
+pub fn java_uuid_hash(uuid: &str) -> i32 {
+    let bits = u128::from_str_radix(&uuid.replace('-', ""), 16).unwrap_or_default();
+    ((bits >> 96) as u32 ^ (bits >> 64) as u32 ^ (bits >> 32) as u32 ^ bits as u32) as i32
+}
+
 /// Get the NovaCraft data directory (%APPDATA%/NovaCraft on Windows).
 /// Creates the directory if it doesn't exist.
 pub fn get_novacraft_dir() -> PathBuf {

@@ -20,7 +20,7 @@ const TRASH_DAYS: u64 = 30;
 
 // ---------- Skin ----------
 
-pub fn custom_skin_path(username: &str) -> PathBuf {
+fn custom_skin_path(username: &str) -> PathBuf {
     utils::get_novacraft_dir()
         .join("skins")
         .join(format!("{}.png", utils::safe_file_stem(username)))
@@ -36,17 +36,37 @@ pub struct Skin {
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-fn data_url(png: &[u8]) -> Option<String> {
-    png.starts_with(PNG_MAGIC)
-        .then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)))
+/// Le immagini che la pagina sa trasformare in una skin: anche JPEG e WebP,
+/// perché le app di messaggi convertono così i PNG che ricevono.
+fn data_url(image: &[u8]) -> Option<String> {
+    let kind = match image {
+        i if i.starts_with(PNG_MAGIC) => "png",
+        i if i.starts_with(b"\xff\xd8\xff") => "jpeg",
+        i if i.starts_with(b"RIFF") && i.get(8..12) == Some(b"WEBP") => "webp",
+        _ => return None,
+    };
+    Some(format!("data:image/{};base64,{}", kind, STANDARD.encode(image)))
 }
 
-/// La skin di un giocatore: quella caricata a mano, oppure quella online
-/// (tenuta da parte per un giorno, e per sempre se manca internet).
+fn read_png(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok().filter(|d| d.starts_with(PNG_MAGIC))
+}
+
 pub async fn skin(username: &str) -> Skin {
+    match skin_png(username).await {
+        Some((png, custom)) => Skin { url: data_url(&png), custom },
+        None => Skin { url: None, custom: false },
+    }
+}
+
+/// La skin di un giocatore: quella caricata a mano (`true`), oppure quella online
+/// (tenuta da parte per un giorno, e per sempre se manca internet).
+///
+/// È la stessa per il launcher e per il gioco: quella che si vede è quella che si ha.
+pub async fn skin_png(username: &str) -> Option<(Vec<u8>, bool)> {
     let name = clean_username(username);
-    if let Some(url) = std::fs::read(custom_skin_path(&name)).ok().and_then(|d| data_url(&d)) {
-        return Skin { url: Some(url), custom: true };
+    if let Some(png) = read_png(&custom_skin_path(&name)) {
+        return Some((png, true));
     }
     let cache = utils::cache_dir().join("skins").join(format!("{}.png", name));
     let age = std::fs::metadata(&cache).map(|m| now_ms().saturating_sub(utils::modified_ms(&m)));
@@ -66,8 +86,7 @@ pub async fn skin(username: &str) -> Skin {
             let _ = downloader::write_atomic(&cache, &png);
         }
     }
-    let url = std::fs::read(&cache).ok().and_then(|d| data_url(&d));
-    Skin { url, custom: false }
+    read_png(&cache).map(|png| (png, false))
 }
 
 pub fn save_skin(username: &str, data: &str) -> Result<(), String> {
@@ -267,7 +286,7 @@ fn import_one(
         std::fs::copy(path, target).map(|_| ()).map_err(|e| format!("Copia non riuscita: {}", e))
     };
 
-    if lower.ends_with(".png") {
+    if [".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| lower.ends_with(e)) {
         done.kind = "skin";
         let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if meta.len() > 1 << 20 {
@@ -275,7 +294,7 @@ fn import_one(
         }
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         done.image = data_url(&data);
-        return done.image.is_some().then_some(()).ok_or("Non è un'immagine PNG valida".to_string());
+        return done.image.is_some().then_some(()).ok_or("Non è un'immagine valida".to_string());
     }
     if lower.ends_with(".mrpack") {
         done.kind = "modpack";

@@ -6,6 +6,8 @@
 //! Dopo la versione si può aggiungere quella del caricatore (`forge@1.20.1@47.4.0`);
 //! `NOVACRAFT_MOD=jei,shader:bsl-shaders` installa anche dei contenuti e
 //! `NOVACRAFT_SOLO=1` si ferma prima di avviare.
+//! `NOVACRAFT_NOME=neymar NOVACRAFT_MONDO=Prova NOVACRAFT_RESTA=60` entra in un mondo
+//! (già dentro `saves`) con quel nome e la sua skin, e resta aperto per guardarla.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -15,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use super::downloader::Tracker;
 use super::launch::{build_command, LaunchSpec};
-use super::{install, modrinth};
+use super::{install, modrinth, skinpack};
 use crate::store::Profile;
-use crate::utils;
+use crate::{files, utils};
 
 /// Il gioco è arrivato al menu quando accende l'audio.
 const READY: [&str; 4] = ["Sound engine started", "OpenAL initialized", "Starting up SoundSystem", "SoundSystem Author"];
@@ -37,7 +39,7 @@ fn avvia_il_gioco() {
     };
     let game_dir = profile.game_dir();
     std::fs::create_dir_all(&game_dir).unwrap();
-    let quiet = "soundCategory_master:0.0\nsound:0.0\nmusic:0.0\nonboardAccessibility:false\n";
+    let quiet = "pauseOnLostFocus:false\nsoundCategory_master:0.0\nsound:0.0\nmusic:0.0\nonboardAccessibility:false\n";
     std::fs::write(game_dir.join("options.txt"), quiet).unwrap();
 
     tauri::async_runtime::block_on(async {
@@ -59,14 +61,20 @@ fn avvia_il_gioco() {
             if first || std::env::var("NOVACRAFT_SOLO").is_ok() {
                 continue;
             }
+            let base = utils::get_novacraft_dir();
+            let name = std::env::var("NOVACRAFT_NOME").unwrap_or_else(|_| "Prova".into());
+            let world = std::env::var("NOVACRAFT_MONDO").ok();
+            let skin: Vec<_> = files::skin_png(&name).await.map(|(png, _)| (name.clone(), png)).into_iter().collect();
+            let jar = ready.vanilla.client_jar(&base);
+            println!("SKIN {:?}", skinpack::apply(&game_dir, &jar, &skin, ready.vanilla.is_legacy()));
             let mut args = build_command(&LaunchSpec {
-                base_dir: &utils::get_novacraft_dir(),
+                base_dir: &base,
                 game_dir: &game_dir,
                 vanilla: &ready.vanilla,
                 loader: ready.loader.as_ref(),
-                username: "Prova",
+                username: &name,
                 ram_mb: 2048,
-                world: None,
+                world: world.as_deref(),
                 join: std::env::var("NOVACRAFT_PORTA").ok().and_then(|p| p.parse().ok()),
             })
             .unwrap();
@@ -82,6 +90,7 @@ fn avvia_il_gioco() {
 }
 
 fn watch(java: &str, args: &[String], dir: &Path) -> (String, Vec<String>) {
+    let stay: u64 = std::env::var("NOVACRAFT_RESTA").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     let started = Instant::now();
     let mut child = Command::new(java)
         .args(args)
@@ -117,9 +126,9 @@ fn watch(java: &str, args: &[String], dir: &Path) -> (String, Vec<String>) {
             log.extend(rx.try_iter());
             return (format!("CHIUSO DA SOLO dopo {:.0} s ({})", secs, status), log);
         }
-        // Tre secondi oltre il menu, per accorgersi di chi si chiude subito dopo.
-        let done = ready.filter(|r| r.elapsed().as_secs() >= 3);
-        if done.is_some() || secs > 150.0 {
+        // Qualche secondo oltre il menu, per accorgersi di chi si chiude subito dopo.
+        let done = ready.filter(|r| r.elapsed().as_secs() >= stay);
+        if done.is_some() || secs > 150.0 + stay as f32 {
             let _ = child.kill();
             let _ = child.wait();
             return match done {

@@ -204,7 +204,7 @@ async function handleDrop(paths) {
   const good = {};
   for (const f of done) {
     if (f.error) toast(`${f.name}: ${f.error}.`, { error: true });
-    else if (f.kind === 'skin') await useSkin(f.image).then(() => toast('Nuova skin indossata!'), failed(`${f.name} non è una skin`));
+    else if (f.kind === 'skin') await useSkin(f.image).then((said) => toast(said), failed(`${f.name} non è una skin`));
     else if (f.kind === 'modpack') {
       go('home');
       const name = f.name.replace(/\.mrpack$/i, '');

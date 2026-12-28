@@ -15,7 +15,7 @@ use tauri::{Emitter, Manager};
 use super::link::Net;
 use super::store::{Server, ServerStore};
 use super::wire::{Card, Need};
-use super::{names, setup, software};
+use super::{names, setup, skins, software};
 use crate::minecraft::downloader::{Progress, Reporter, Tracker};
 use crate::minecraft::session::{decode, explain, lock, LogBuffer, LogPage, Session, CANCELLED};
 use crate::minecraft::{content, modrinth};
@@ -425,6 +425,8 @@ fn react(app: &tauri::AppHandle, event: Event) {
         }
         Event::Joined(name) => {
             let name = name.to_string();
+            let (handle, who) = (app.clone(), name.clone());
+            tauri::async_runtime::spawn(async move { dress(&handle, &who).await });
             servers.change(app, |l| {
                 if !l.players.contains(&name) {
                     l.players.push(name);
@@ -463,6 +465,17 @@ fn react(app: &tauri::AppHandle, event: Event) {
                 let _ = store.save();
             }
         }
+    }
+}
+
+/// Fa mettere a chi è entrato la skin giusta, dove ci pensa un'aggiunta del server.
+async fn dress(app: &tauri::AppHandle, name: &str) {
+    let servers = app.state::<Servers>();
+    let Ok(server) = servers.server(&servers.live().id) else { return };
+    let host = app.state::<Session>().store().settings.username.clone();
+    let custom = skins::is_custom(&server, &host, name).await;
+    if let Some(command) = skins::on_join(&server, name, custom) {
+        let _ = servers.command(&command);
     }
 }
 

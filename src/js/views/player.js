@@ -4,7 +4,7 @@ import { invoke } from '../api.js';
 import { scene } from '../scene.js';
 import { emit, on, saveSettings, state } from '../state.js';
 import { button, failed, h, toast } from '../ui/dom.js';
-import { defaultSkin, face, isSlim, loadImage, toCanvas } from '../world/skin.js';
+import { defaultSkin, face, isSlim, loadImage, restoreHoles, toCanvas } from '../world/skin.js';
 import { field, openOver } from './sheet.js';
 
 const faces = new Map();
@@ -49,19 +49,23 @@ export async function loadSkin() {
   emit('skin');
 }
 
-/** Usa un'immagine come skin (da file o trascinata). */
+/** Usa un'immagine come skin (da file o trascinata) e torna la frase da dire. */
 export async function useSkin(url) {
   const canvas = toCanvas(await loadImage(url));
+  const repaired = restoreHoles(canvas);
   await invoke('skin_set', { name: state.settings.username, data: canvas.toDataURL('image/png') });
   faces.delete(state.settings.username);
   await loadSkin();
   scene.greet();
+  return repaired
+    ? 'Skin indossata! Il file non aveva le parti trasparenti: le ho ricostruite. Col PNG originale verrebbe più nitida.'
+    : 'Ti sta benissimo! La vedrai anche in gioco dal prossimo avvio.';
 }
 
 export function openPlayer() {
   const input = h('input', { id: 'player-name', type: 'text', maxLength: 16, value: state.settings.username, spellcheck: false, autocomplete: 'off' });
   const recent = h('div.names');
-  const file = h('input', { type: 'file', accept: 'image/png', hidden: true });
+  const file = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: true });
   const remove = button('Togli', { icon: 'trash', onclick: async () => {
     try {
       await invoke('skin_remove', { name: state.settings.username });
@@ -78,7 +82,7 @@ export function openPlayer() {
     remove.hidden = !current.custom;
     status.textContent = current.custom
       ? 'Stai usando una skin caricata da te. La vedi anche in gioco quando giochi da solo.'
-      : 'Questa è la skin dell’account con questo nome. Puoi caricarne una tua: basta un file PNG 64×64, anche trascinandolo qui.';
+      : 'Questa è la skin dell’account con questo nome, e la vedi anche in gioco. Puoi caricarne una tua: basta un’immagine 64×64, meglio se PNG, anche trascinandola qui.';
     const others = state.settings.recentNames.filter((n) => n !== state.settings.username);
     recent.replaceChildren(...others.map((n) => {
       const img = h('img', { alt: '' });
@@ -110,9 +114,9 @@ export function openPlayer() {
     if (!f) return;
     const url = URL.createObjectURL(f);
     try {
-      await useSkin(url);
+      const said = await useSkin(url);
       sync();
-      toast('Ti sta benissimo! La vedrai anche in gioco dal prossimo avvio.');
+      toast(said);
     } catch (e) {
       failed('Non posso usare questa skin')(e);
     } finally {

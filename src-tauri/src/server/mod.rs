@@ -6,6 +6,7 @@ pub mod link;
 pub mod names;
 pub mod run;
 pub mod setup;
+pub mod skins;
 pub mod software;
 pub mod store;
 pub mod tray;

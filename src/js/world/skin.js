@@ -87,6 +87,38 @@ function mirrorLimbs(g) {
   }
 }
 
+/**
+ * Un JPEG (come le foto di WhatsApp) non conosce la trasparenza: riempie i vuoti
+ * di bianco o di nero, e in gioco diventerebbero un guscio intorno al personaggio.
+ * Il colore del riempimento si legge dove una skin non disegna mai niente.
+ * Torna `true` se c'era qualcosa da ricostruire.
+ */
+export function restoreHoles(canvas) {
+  const g = canvas.getContext('2d', { willReadFrequently: true });
+  const image = g.getImageData(0, 0, 64, 64);
+  const { data } = image;
+  const pixels = (areas) => areas.flatMap(([x, y, w, h]) => Array.from({ length: w * h }, (_, i) => ((y + Math.floor(i / w)) * 64 + x + (i % w)) * 4));
+  if (pixels([[0, 0, 64, 32]]).some((i) => data[i + 3] < 255)) return false;
+
+  const unused = pixels([[0, 0, 8, 8], [24, 0, 16, 8], [56, 0, 8, 8], [56, 16, 8, 16]]);
+  const fill = [0, 1, 2].map((c) => unused.map((i) => data[i + c]).sort((a, b) => a - b)[unused.length >> 1]);
+  const luma = (r, gr, b) => 0.299 * r + 0.587 * gr + 0.114 * b;
+  // Il JPEG sbava i colori molto più della luminosità: le due soglie sono diverse.
+  const empty = (i) => Math.abs(luma(data[i], data[i + 1], data[i + 2]) - luma(...fill)) < 20
+    && fill.every((v, c) => Math.abs(data[i + c] - v) < 60);
+  // Se lì c'è un disegno vero, non è un riempimento.
+  if (unused.filter(empty).length < unused.length * 0.9) return false;
+
+  const clear = (list) => list.forEach((i) => data.fill(0, i, i + 4));
+  // Il secondo strato: cappello, giacca, maniche e pantaloni.
+  clear(pixels([[32, 0, 32, 16], [0, 32, 56, 16], [0, 48, 16, 16], [48, 48, 16, 16]]).filter(empty));
+  // Le colonne che restano vuote quando le braccia sono sottili.
+  const gap = pixels([[50, 16, 2, 4], [54, 20, 2, 12]]);
+  if (gap.every(empty)) clear(gap);
+  g.putImageData(image, 0, 0);
+  return true;
+}
+
 /** Braccia sottili? Nelle skin "slim" quella colonna del braccio è vuota. */
 export function isSlim(canvas) {
   return canvas.getContext('2d', { willReadFrequently: true }).getImageData(54, 20, 1, 12).data[3] === 0;

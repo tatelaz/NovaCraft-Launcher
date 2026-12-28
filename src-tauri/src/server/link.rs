@@ -18,7 +18,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use super::run::{Knock, Servers};
 use super::store::{random_hex, Friend, Server};
-use super::{names, setup};
+use super::{names, setup, skins};
 use super::wire::{self, Entering, Hello, Refusal, Reply};
 use crate::minecraft::session::{lock, Session};
 use crate::store::{clean_username, now_ms};
@@ -222,7 +222,7 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
                     Ok(())
                 }
                 Some(false) => {
-                    remember(&servers, &server.id, &key, &name, false, false);
+                    remember(&servers, &server.id, &key, &name, false, false, false);
                     Err(Refusal::Refused)
                 }
                 // Se n'è andato o nessuno ha risposto: non è un no, può ribussare.
@@ -233,15 +233,16 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
     if let Err(why) = verdict {
         return refuse(&mut tx, why).await;
     }
-    let welcome = |servers: &Servers| Reply::Welcome { card: Box::new(servers.card(&server, &host_name)) };
-    wire::send(&mut tx, &welcome(&servers)).await?;
+    let skins = if hello.peek { Vec::new() } else { skins::for_guest(&server, &host_name, &name).await };
+    wire::send(&mut tx, &Reply::Welcome { card: Box::new(servers.card(&server, &host_name)), skins }).await?;
     if hello.peek {
         let _ = tx.finish();
         let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
         return Ok(());
     }
 
-    remember(&servers, &server.id, &key, &name, true, same_person);
+    skins::keep(&server, &name, hello.skin.as_deref());
+    remember(&servers, &server.id, &key, &name, true, same_person, hello.custom && hello.skin.is_some());
     lock(&servers.net.guests).insert(key.clone(), conn.clone());
     let voice = tauri::async_runtime::spawn(voice_to_server(conn.clone(), VOICE_PORT));
     while let Ok((tx, rx)) = conn.accept_bi().await {
@@ -278,7 +279,7 @@ async fn ask_host(app: &tauri::AppHandle, key: &str, name: &str, moved: bool, co
     answer
 }
 
-fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool, same_person: bool) {
+fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool, same_person: bool, custom: bool) {
     let mut store = servers.store();
     if let Ok(s) = store.get_mut(id) {
         if same_person {
@@ -287,7 +288,7 @@ fn remember(servers: &Servers, id: &str, key: &str, name: &str, allowed: bool, s
             names::claim(&mut s.names, name, key);
         }
         s.friends.retain(|f| f.key != key);
-        s.friends.push(Friend { key: key.into(), name: name.into(), allowed, last_seen: now_ms() });
+        s.friends.push(Friend { key: key.into(), name: name.into(), allowed, last_seen: now_ms(), custom });
     }
     let _ = store.save();
 }
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn who_can_enter() {
         use super::names::Claim;
-        let f = |key: &str, name: &str, allowed| Friend { key: key.into(), name: name.into(), allowed, last_seen: 0 };
+        let f = |key: &str, name: &str, allowed| Friend { key: key.into(), name: name.into(), allowed, last_seen: 0, custom: false };
         let c = |name: &str, key: &str| Claim { name: name.into(), key: key.into() };
         let mut server = Server {
             friends: vec![f("k1", "Rick", true), f("k2", "Sofi", false), f("k3", "Teo", true)],

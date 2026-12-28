@@ -91,6 +91,9 @@ pub fn write_config(server: &Server, port: u16, host: &str) -> Result<(), String
     add_operator(&dir, &server.version, host).map_err(fail)?;
     if server.software().has_plugins() {
         paper_config(&dir).map_err(fail)?;
+        if super::skins::has_addon(server) {
+            skins_config(&dir).map_err(fail)?;
+        }
     }
     if server.options.voice {
         voice_config(server).map_err(fail)?;
@@ -123,6 +126,33 @@ fn paper_config(dir: &Path) -> std::io::Result<()> {
         std::fs::write(path, "enabled: false\nserverUuid: 00000000-0000-0000-0000-000000000000\nlogFailedRequests: false\n")?;
     }
     Ok(())
+}
+
+/// SkinsRestorer non deve mettere le skin da solo: a chi entra pensa `skins::on_join`.
+fn skins_config(dir: &Path) -> std::io::Result<()> {
+    let folder = dir.join("plugins").join("SkinsRestorer");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join("config.yml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let new = no_join_skins(&text);
+    if new == text { Ok(()) } else { std::fs::write(path, new) }
+}
+
+/// Cambia solo quell'opzione; quello che manca nel file lo aggiunge il plugin.
+fn no_join_skins(text: &str) -> String {
+    const ON: &str = "disableOnJoinSkins: true";
+    if text.contains("disableOnJoinSkins:") {
+        return text.replace("disableOnJoinSkins: false", ON);
+    }
+    match text.lines().position(|l| l.trim_end() == "advanced:") {
+        Some(at) => {
+            let mut lines: Vec<&str> = text.lines().collect();
+            let option = format!("    {}", ON);
+            lines.insert(at + 1, &option);
+            lines.join("\n") + "\n"
+        }
+        None => format!("{}\nadvanced:\n    {}\n", text.trim_end(), ON).trim_start().to_string(),
+    }
 }
 
 /// Anche la chat vocale passa dal nostro collegamento, quindi ascolta solo qui.
@@ -164,7 +194,9 @@ pub fn addon_projects(option: &str, software: Software) -> Option<&'static [&'st
         // Quasi lo stesso nome, ma è un'altra mod: SkinsRestorer su Fabric e NeoForge
         // tiene fermo per 40 secondi chi entra la prima volta, e il gioco rinuncia a 30.
         "skins" if modded => Some(&["skinrestorer"]),
-        "approve" | "autoStop" | "backups" => Some(&[]),
+        // Le skin se le scambiano già i launcher (`skins.rs`): quelle aggiunte servono
+        // in più, per chi arriva mentre gli altri stanno già giocando.
+        "skins" | "approve" | "autoStop" | "backups" => Some(&[]),
         _ => None,
     }
 }
@@ -222,7 +254,7 @@ pub async fn sync_addons(server: &Server) -> (Vec<(String, Vec<String>)>, Vec<St
                 Ok(report) => files.extend(report.installed),
                 Err(e) => {
                     eprintln!("[NovaCraft] {}: {}", project, e);
-                    if !problems.iter().any(|p| p == option) {
+                    if option != "skins" && !problems.iter().any(|p| p == option) {
                         problems.push(option.to_string());
                     }
                 }
@@ -378,6 +410,16 @@ pub fn restore_backup(server: &Server, file: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skins_plugin_waits_for_us() {
+        assert_eq!(no_join_skins(""), "advanced:\n    disableOnJoinSkins: true\n");
+        let on = no_join_skins("a: 1\nadvanced:\n    disableOnJoinSkins: false\n    b: 2\n");
+        assert_eq!(on, "a: 1\nadvanced:\n    disableOnJoinSkins: true\n    b: 2\n");
+        assert_eq!(no_join_skins(&on), on);
+        assert_eq!(no_join_skins("advanced:\n    b: 2\n"), "advanced:\n    disableOnJoinSkins: true\n    b: 2\n");
+        assert_eq!(no_join_skins("a: 1\n"), "a: 1\nadvanced:\n    disableOnJoinSkins: true\n");
+    }
 
     #[test]
     fn properties_keep_what_we_do_not_know() {
