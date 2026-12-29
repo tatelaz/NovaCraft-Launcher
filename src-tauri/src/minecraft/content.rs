@@ -120,7 +120,7 @@ fn pretty_name(file: &str) -> String {
     stem.replace(['_', '-'], " ")
 }
 
-fn read_inside(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
+pub fn read_inside(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     if path.is_dir() {
         std::fs::File::open(path.join(name)).ok()?.take(limit).read_to_end(&mut data).ok()?;
@@ -216,10 +216,14 @@ fn read_mod(path: &Path) -> Option<Meta> {
     Some(Meta { loaders, ..first })
 }
 
-fn from_json(text: &str, pick: impl Fn(serde_json::Value) -> serde_json::Value) -> Meta {
-    // Certe mod vanno a capo dentro i testi, che in JSON non si può: rimediamo.
+/// Certe mod vanno a capo dentro i testi, che in JSON non si può: rimediamo.
+pub fn loose_json(text: &str) -> Option<serde_json::Value> {
     let text: String = text.trim_start_matches('\u{feff}').chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text).map(pick) else { return Meta::default() };
+    serde_json::from_str(&text).ok()
+}
+
+fn from_json(text: &str, pick: impl Fn(serde_json::Value) -> serde_json::Value) -> Meta {
+    let Some(json) = loose_json(text).map(pick) else { return Meta::default() };
     let string = |key: &str| known(json[key].as_str().unwrap_or_default());
     let icon = match &json["icon"] {
         serde_json::Value::String(s) => Some(s.clone()),

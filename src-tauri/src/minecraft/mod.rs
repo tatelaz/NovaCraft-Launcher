@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod modpack;
 pub mod modrinth;
 pub mod natives;
+pub mod needs;
 #[cfg(test)]
 mod prova;
 pub mod session;

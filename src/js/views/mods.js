@@ -262,9 +262,10 @@ export function mods(page, target, { server = null, draft = null } = {}) {
     const run = async (files) => {
       updateAll.disabled = true;
       try {
-        const n = await invoke('content_update', { id: p.id, files });
+        const { done, held } = await invoke('content_update', { id: p.id, files });
         if (p.loaderVersion) await reloadStore();
-        toast(`${plural(n, 'mod aggiornata', 'mod aggiornate')}.`);
+        const kept = held.length && `${held.length === 1 ? 'Una è rimasta' : `${held.length} sono rimaste`} com’era${held.length === 1 ? '' : 'no'}, altrimenti il gioco non partirebbe: ${held.join('; ')}.`;
+        toast([done > 0 && `${plural(done, 'mod aggiornata', 'mod aggiornate')}.`, kept].filter(Boolean).join(' '), kept ? { time: 12000 } : undefined);
       } catch (e) {
         failed('Aggiornamento non riuscito')(e);
       }

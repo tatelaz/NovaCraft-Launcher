@@ -201,7 +201,7 @@ const run = {
   },
   undo_remove: () => void (run.trash && mods.push(run.trash)),
   content_updates: async () => (await wait(600), [{ file: 'sodium-fabric-0.9.3.jar', version: '0.9.4' }]),
-  content_update: async () => (await wait(900), 1),
+  content_update: async () => (await wait(900), { done: 1, held: [] }),
   modpack_install: async ({ name, biome }) => {
     setGame({ status: 'preparing', profileId: 'modpack', since: 0 });
     for (let d = 0; d < 10; d++) {

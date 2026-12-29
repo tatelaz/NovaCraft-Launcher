@@ -145,7 +145,7 @@ pub fn restore(token: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to).or_else(|e| {
         if !from.is_file() {
             return Err(e);

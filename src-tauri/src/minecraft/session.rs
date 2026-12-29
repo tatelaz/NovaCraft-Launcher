@@ -17,7 +17,7 @@ use tauri::{Emitter, Manager};
 use super::downloader::{Progress, Reporter, Tracker};
 use super::install::{self, Ready};
 use super::launch::{self, LaunchSpec};
-use super::{modrinth, skinpack};
+use super::{modrinth, needs, skinpack};
 use crate::store::{now_ms, Profile, Store};
 use crate::{files, utils};
 
@@ -51,7 +51,7 @@ pub struct ExitReport {
     pub code: Option<i32>,
     pub log: String,
     pub crash_report: Option<String>,
-    /// Causa riconosciuta: "memory", "missing-mod", "bad-mods", "graphics" o vuota.
+    /// Causa riconosciuta: "memory", "missing-mod", "wrong-version", "bad-mods", "graphics" o vuota.
     pub cause: &'static str,
     /// La riga di log che spiega la causa.
     pub detail: String,
@@ -602,7 +602,7 @@ fn missing_dependency(line: &str) -> Option<String> {
 
 /// Riconosce le cause di crash più comuni e la riga che le racconta.
 pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, String) {
-    const CAUSES: [(&str, &[&str]); 4] = [
+    const CAUSES: [(&str, &[&str]); 5] = [
         ("memory", &["OutOfMemoryError", "Could not reserve enough space", "insufficient memory"]),
         (
             "missing-mod",
@@ -618,6 +618,7 @@ pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, Strin
                 FORGE_REFUSES,
             ],
         ),
+        ("wrong-version", &["only the wrong version"]), // Fabric
         (
             "bad-mods",
             &["Incompatible mods found", "Mixin apply failed", "MixinApplyError", "mixin.throwables", "Could not execute entrypoint", "LoaderExceptionModCrash", "ModLoadingException"],
@@ -628,7 +629,7 @@ pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, Strin
     for (cause, signs) in CAUSES {
         for sign in signs {
             if let Some(line) = lines.iter().find(|l| l.contains(sign)) {
-                if let Some(text) = missing_dependency(line) {
+                if let Some(text) = missing_dependency(line).or_else(|| wrong_version(line)) {
                     return (cause, text);
                 }
                 return (cause, line.trim().trim_start_matches("- ").chars().take(400).collect());
@@ -636,6 +637,22 @@ pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, Strin
         }
     }
     ("", String::new())
+}
+
+/// Traduce la riga con cui Fabric dice che una mod c'è, ma non della versione giusta:
+/// "Mod 'Iris' (iris) 1.6.11 requires version 0.5.3 of mod 'Sodium' (sodium), but only the wrong version is present: 0.4.10+build.27!"
+fn wrong_version(line: &str) -> Option<String> {
+    let (asks, rest) = line.split_once(" requires ")?;
+    let (range, rest) = rest.split_once(" of mod ").or_else(|| rest.split_once(" of "))?;
+    let have = rest.split_once("present: ")?.1.trim().trim_end_matches('!');
+    let name = |text: &str| Some(text.split_once('\'')?.1.split_once('\'')?.0.to_string());
+    let (by, needed) = (name(asks)?, name(rest)?);
+    let range = match range.strip_prefix("version ").map(|v| v.split_once(" or later").map_or((v, false), |(v, _)| (v, true))) {
+        Some((v, true)) => format!("{} dalla {} in su", needed, needs::short(v).trim_end_matches('-')),
+        Some((v, false)) if !v.contains(' ') => format!("{} {}", needed, needs::short(v)),
+        _ => format!("un'altra versione di {}", needed),
+    };
+    Some(format!("{} vuole {}, ma qui c'è la {}", by, range, needs::short(have)))
 }
 
 fn newest_since(dir: &Path, since: SystemTime) -> Option<String> {
@@ -714,6 +731,22 @@ mod tests {
         assert_eq!(
             missing_dependency("Mod ID: 'mantle', Requested by: 'tconstruct', Expected range: '', Actual version: '[MISSING]'").unwrap(),
             "tconstruct vuole mantle, che non c'è"
+        );
+        // Quello che scrive davvero Fabric, preso da una segnalazione.
+        let iris = [
+            "[main/ERROR]: Incompatible mods found!",
+            "\t - Replace mod 'Sodium' (sodium) 0.4.10+build.27 with version 0.5.3.",
+            "\t - Mod 'Iris' (iris) 1.6.11 requires version 0.5.3 of mod 'Sodium' (sodium), but only the wrong version is present: 0.4.10+build.27!",
+        ];
+        let (c, d) = explain(iris.into_iter());
+        assert_eq!((c, d.as_str()), ("wrong-version", "Iris vuole Sodium 0.5.3, ma qui c'è la 0.4.10"));
+        assert_eq!(
+            wrong_version("- Mod 'A' (a) 1 requires version 0.9.3- or later of mod 'B' (b), but only the wrong version is present: 0.8.0!").unwrap(),
+            "A vuole B dalla 0.9.3 in su, ma qui c'è la 0.8.0"
+        );
+        assert_eq!(
+            wrong_version("- Mod 'A' (a) 1 requires any 0.6.x version of mod 'B' (b), but only the wrong version is present: 0.8.0!").unwrap(),
+            "A vuole un'altra versione di B, ma qui c'è la 0.8.0"
         );
         assert_eq!(explain(["java.lang.OutOfMemoryError: Java heap space"].into_iter()).0, "memory");
         assert_eq!(explain(["org.lwjgl.LWJGLException: Pixel format not accelerated"].into_iter()).0, "graphics");

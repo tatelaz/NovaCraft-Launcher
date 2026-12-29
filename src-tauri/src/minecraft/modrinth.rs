@@ -2,15 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::content::{self, folder_for};
 use super::downloader::{self, get_json, http_client};
 use super::loader::{self, Loader};
-use crate::utils;
+use super::needs::{self, Card};
+use crate::{files, utils};
 
 const API: &str = "https://api.modrinth.com/v2";
 const WHO: &str = "Modrinth";
+/// Quante versioni di una mod provare, prima di arrendersi, per trovarne una che vada d'accordo con le altre.
+const TRIES: usize = 8;
 
 #[derive(Deserialize, Serialize, Clone)]
 pub struct SearchHit {
@@ -35,6 +39,8 @@ pub struct SearchResult {
 
 #[derive(Deserialize, Clone)]
 pub struct Version {
+    #[serde(default)]
+    id: String,
     pub project_id: String,
     #[serde(default)]
     pub version_number: String,
@@ -309,8 +315,10 @@ pub fn count_enabled_mods(game_dir: &Path) -> usize {
         .count()
 }
 
+/// Una mod che serve a un'altra.
 enum Wanted {
-    Project(String),
+    /// Il progetto e, se la dice, la versione con cui è stata provata.
+    Project(String, Option<String>),
     Version(String),
 }
 
@@ -321,7 +329,7 @@ async fn missing_message(wanted: &Wanted, loader: Loader, game_version: &str) ->
         title: String,
     }
     let name = match wanted {
-        Wanted::Project(id) => get_json::<Project>(&format!("{}/project/{}", API, urlencoding::encode(id)), WHO).await.ok(),
+        Wanted::Project(id, _) => get_json::<Project>(&format!("{}/project/{}", API, urlencoding::encode(id)), WHO).await.ok(),
         Wanted::Version(_) => None,
     };
     let name = name.map_or("un'altra mod".to_string(), |p| p.title);
@@ -331,7 +339,8 @@ async fn missing_message(wanted: &Wanted, loader: Loader, game_version: &str) ->
 /// Trova la versione giusta di una mod che serve a un'altra.
 async fn find_wanted(wanted: &Wanted, loader: Loader, game_version: &str) -> Result<Version, String> {
     let project = match wanted {
-        Wanted::Project(id) => id.clone(),
+        // Meglio il progetto: scegliamo noi la versione giusta per *questo* Minecraft.
+        Wanted::Project(id, _) => id.clone(),
         Wanted::Version(id) => {
             let version: Version = get_json(&format!("{}/version/{}", API, urlencoding::encode(id)), WHO).await?;
             if fits(&version, &loaders_for("mod", loader, game_version)) {
@@ -343,8 +352,149 @@ async fn find_wanted(wanted: &Wanted, loader: Loader, game_version: &str) -> Res
     best_version(&project, "mod", loader, Some(game_version)).await
 }
 
-/// Installa una mod e, a catena, tutte quelle che le servono (es. Fabric API),
-/// saltando ciò che c'è già.
+/// Le altre versioni da provare se la migliore non va d'accordo con le mod che ci
+/// sono: prima quella consigliata, poi le stabili dalla più nuova, poi le altre.
+async fn other_versions(best: &Version, advised: Option<&str>, loader: Loader, game_version: &str) -> Vec<Version> {
+    let loaders = loaders_for("mod", loader, game_version);
+    let mut all = project_versions(&best.project_id, &loaders, Some(game_version)).await.unwrap_or_default();
+    all.retain(|v| v.id != best.id);
+    all.sort_by_key(|v| (Some(v.id.as_str()) != advised, v.version_type != "release"));
+    all.truncate(TRIES - 1);
+    all
+}
+
+/// Dove aspettano le mod scaricate finché non si sa che vanno bene insieme.
+struct Waiting(PathBuf);
+
+impl Waiting {
+    fn new() -> Waiting {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        Waiting(utils::cache_dir().join("tmp").join(format!("mod-{}-{}", std::process::id(), n)))
+    }
+
+    /// Scarica una versione (una volta sola) e legge che cosa vuole dalle altre.
+    async fn fetch(&self, version: &Version) -> Result<Picked, String> {
+        let file = download_version(version, &self.0).await?;
+        let card = needs::read(&self.0.join(&file));
+        Ok(Picked { version: version.clone(), file, card })
+    }
+
+    /// Mette una mod al suo posto.
+    fn place(&self, file: &str, mods_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(mods_dir)
+            .and_then(|_| files::move_path(&self.0.join(file), &mods_dir.join(file)))
+            .map_err(|e| format!("Impossibile salvare {} (il gioco è aperto?): {}", file, e))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Picked {
+    version: Version,
+    file: String,
+    card: Option<Card>,
+}
+
+/// Perché una mod nuova non può stare con quelle che ci sono e quelle già scelte.
+fn trouble(here: &[Card], picked: &[Picked], new: &Picked) -> Option<String> {
+    let mut cards: Vec<&Card> = here.iter().chain(picked.iter().filter_map(|p| p.card.as_ref())).collect();
+    let fresh = cards.len();
+    cards.push(new.card.as_ref()?);
+    needs::clash(&cards, fresh).map(|c| c.why)
+}
+
+/// Una mod e tutto ciò che le serve, pronti da mettere al loro posto.
+#[derive(Default)]
+struct Plan {
+    picked: Vec<Picked>,
+    warnings: Vec<String>,
+}
+
+/// Sceglie, a catena, tutte le mod che servono a `root` (es. Fabric API), saltando
+/// ciò che c'è già. Se due non possono stare insieme restituisce `None`, oppure con
+/// `anyway` va avanti lo stesso e lo dice.
+async fn plan(
+    root: &Version,
+    loader: Loader,
+    game_version: &str,
+    here: &[Card],
+    installed: &HashMap<String, String>,
+    waiting: &Waiting,
+    anyway: bool,
+) -> Result<Option<Plan>, String> {
+    let runs = loaders_for("mod", loader, game_version);
+    let mut plan = Plan::default();
+    let first = waiting.fetch(root).await?;
+    if let Some(why) = trouble(here, &[], &first) {
+        if !anyway {
+            return Ok(None);
+        }
+        plan.warnings.push(format!("Attenzione: {}.", why));
+    }
+    let mut visited: HashSet<String> = HashSet::from([root.project_id.clone()]);
+    // Insieme a ogni mod: se non si trova, va detto?
+    let mut queue: VecDeque<(Wanted, bool)> = VecDeque::new();
+    let mut last = first;
+    loop {
+        // Un file solo per più caricatori elenca anche ciò che serve agli altri
+        // (Fabric API su NeoForge, per esempio): se non c'è, qui non serve.
+        let only_ours = last.version.loaders.iter().all(|l| runs.contains(&l.as_str()));
+        for dep in last.version.dependencies.iter().filter(|d| d.dependency_type == "required") {
+            match (&dep.project_id, &dep.version_id) {
+                (Some(pid), advised) if !installed.contains_key(pid) && !visited.contains(pid) => {
+                    queue.push_back((Wanted::Project(pid.clone(), advised.clone()), only_ours))
+                }
+                (None, Some(vid)) => queue.push_back((Wanted::Version(vid.clone()), only_ours)),
+                _ => {}
+            }
+        }
+        plan.picked.push(last);
+
+        last = loop {
+            let Some((wanted, important)) = queue.pop_front() else { return Ok(Some(plan)) };
+            let Ok(best) = find_wanted(&wanted, loader, game_version).await else {
+                if important {
+                    plan.warnings.push(missing_message(&wanted, loader, game_version).await);
+                }
+                continue;
+            };
+            if !visited.insert(best.project_id.clone()) || installed.contains_key(&best.project_id) {
+                continue;
+            }
+            let chosen = waiting.fetch(&best).await?;
+            let Some(why) = trouble(here, &plan.picked, &chosen) else { break chosen };
+            let advised = match &wanted {
+                Wanted::Project(_, v) => v.as_deref(),
+                Wanted::Version(v) => Some(v.as_str()),
+            };
+            let mut better = None;
+            for v in other_versions(&best, advised, loader, game_version).await {
+                let other = waiting.fetch(&v).await?;
+                if trouble(here, &plan.picked, &other).is_none() {
+                    better = Some(other);
+                    break;
+                }
+            }
+            match better {
+                Some(other) => break other,
+                None if !anyway => return Ok(None),
+                None => {
+                    plan.warnings.push(format!("Attenzione: {}.", why));
+                    break chosen;
+                }
+            }
+        };
+    }
+}
+
+/// Installa una mod con tutte quelle che le servono. Se l'ultima versione non può
+/// stare con le altre ne prova una precedente; se non va bene nessuna mette
+/// l'ultima e lo dice.
 async fn install_mod_tree(
     root: &str,
     loader: Loader,
@@ -354,51 +504,32 @@ async fn install_mod_tree(
     report: &mut InstallReport,
     is_main: bool,
 ) -> Result<(), String> {
-    let runs = loaders_for("mod", loader, game_version);
-    // Insieme a ogni mod: se non si trova, va detto?
-    let mut queue = VecDeque::from([(Wanted::Project(root.to_string()), true)]);
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut is_root = true;
-
-    while let Some((wanted, important)) = queue.pop_front() {
-        let result = find_wanted(&wanted, loader, game_version).await;
-        let root_now = std::mem::replace(&mut is_root, false);
-        let version = match result {
-            Ok(v) => v,
-            Err(e) if root_now => return Err(e),
-            Err(_) => {
-                if important {
-                    report.warnings.push(missing_message(&wanted, loader, game_version).await);
-                }
-                continue;
-            }
-        };
-        if !visited.insert(version.project_id.clone()) {
-            continue;
-        }
-        if installed.contains_key(&version.project_id) {
-            report.already_installed |= root_now && is_main;
-            continue;
-        }
-
-        let filename = download_version(&version, mods_dir).await?;
-        installed.insert(version.project_id.clone(), filename.clone());
-        report.installed.push(filename);
-
-        // Un file solo per più caricatori elenca anche ciò che serve agli altri
-        // (Fabric API su NeoForge, per esempio): se non c'è, qui non serve.
-        let only_ours = version.loaders.iter().all(|l| runs.contains(&l.as_str()));
-        for dep in version.dependencies.iter().filter(|d| d.dependency_type == "required") {
-            match (&dep.project_id, &dep.version_id) {
-                // Meglio il progetto: scegliamo noi la versione giusta per *questo* Minecraft.
-                (Some(pid), _) if !installed.contains_key(pid) && !visited.contains(pid) => {
-                    queue.push_back((Wanted::Project(pid.clone()), only_ours))
-                }
-                (None, Some(vid)) => queue.push_back((Wanted::Version(vid.clone()), only_ours)),
-                _ => {}
+    let best = best_version(root, "mod", loader, Some(game_version)).await?;
+    if installed.contains_key(&best.project_id) {
+        report.already_installed |= is_main;
+        return Ok(());
+    }
+    let here: Vec<Card> = needs::in_folder(mods_dir).into_iter().map(|(_, card)| card).collect();
+    let waiting = Waiting::new();
+    let mut found = plan(&best, loader, game_version, &here, installed, &waiting, false).await?;
+    if found.is_none() {
+        for v in other_versions(&best, None, loader, game_version).await {
+            found = plan(&v, loader, game_version, &here, installed, &waiting, false).await?;
+            if found.is_some() {
+                break;
             }
         }
     }
+    let plan = match found {
+        Some(p) => p,
+        None => plan(&best, loader, game_version, &here, installed, &waiting, true).await?.unwrap_or_default(),
+    };
+    for p in plan.picked {
+        waiting.place(&p.file, mods_dir)?;
+        installed.insert(p.version.project_id, p.file.clone());
+        report.installed.push(p.file);
+    }
+    report.warnings.extend(plan.warnings);
     Ok(())
 }
 
@@ -502,32 +633,64 @@ pub async fn updates(game_dir: &Path, loader: Loader, game_version: &str) -> Res
         .collect())
 }
 
+/// Com'è andato un aggiornamento.
+#[derive(Serialize, Default)]
+pub struct Updated {
+    pub done: usize,
+    /// Perché certe mod sono rimaste com'erano.
+    pub held: Vec<String>,
+}
+
 /// Aggiorna le mod indicate. La versione vecchia finisce nel cestino del launcher.
+/// Una versione nuova che non può stare con le altre mod si lascia dov'è.
 pub async fn apply_updates(
     game_dir: &Path,
     loader: Loader,
     game_version: &str,
     files: &[String],
-) -> Result<usize, String> {
+) -> Result<Updated, String> {
     let mods_dir = game_dir.join(mods_folder(loader));
-    let mut done = 0;
+    let waiting = Waiting::new();
+    let mut ready: Vec<(String, Picked)> = Vec::new();
     for (file, version) in newer_versions(game_dir, loader, game_version).await? {
-        if !files.contains(&file) {
-            continue;
+        if files.contains(&file) {
+            ready.push((file, waiting.fetch(&version).await?));
         }
-        let new_name = download_version(&version, &mods_dir).await?;
-        if new_name != file {
+    }
+    let mut result = Updated { done: 0, held: keep_working(&needs::in_folder(&mods_dir), &mut ready) };
+    for (file, new) in ready {
+        if new.file != file {
             crate::files::trash(&mods_dir.join(&file))?;
         }
+        waiting.place(&new.file, &mods_dir)?;
         if file.ends_with(".disabled") {
-            content::toggle(game_dir, if loader == Loader::Paper { "plugin" } else { "mod" }, &new_name)?; // era spenta: resta spenta
+            content::toggle(game_dir, if loader == Loader::Paper { "plugin" } else { "mod" }, &new.file)?; // era spenta: resta spenta
         }
-        done += 1;
+        result.done += 1;
     }
-    if done > 0 {
+    if result.done > 0 {
         loader::mods_changed(loader, game_version);
     }
-    Ok(done)
+    Ok(result)
+}
+
+/// Toglie dagli aggiornamenti quelli che romperebbero il gioco, e dice perché.
+fn keep_working(here: &[(String, Card)], ready: &mut Vec<(String, Picked)>) -> Vec<String> {
+    let mut held = Vec::new();
+    loop {
+        // Come sarebbe la cartella dopo: chi resta, poi chi arriva (le mod spente non contano).
+        let mut cards: Vec<&Card> =
+            here.iter().filter(|(file, _)| !ready.iter().any(|(old, _)| old == file)).map(|(_, card)| card).collect();
+        let fresh = cards.len();
+        let arriving: Vec<usize> =
+            (0..ready.len()).filter(|i| !ready[*i].0.ends_with(".disabled") && ready[*i].1.card.is_some()).collect();
+        cards.extend(arriving.iter().filter_map(|i| ready[*i].1.card.as_ref()));
+        let Some(clash) = needs::clash(&cards, fresh) else { return held };
+        // Se sono nuove tutte e due, aspetta quella che l'altra non è ancora pronta a usare.
+        let waits = if clash.about >= fresh { clash.about } else { clash.who };
+        held.push(clash.why);
+        ready.remove(arriving[waits - fresh]);
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +700,7 @@ mod tests {
     #[test]
     fn mislabelled_files_are_ignored() {
         let v = |file: &str, loaders: &[&str]| Version {
+            id: String::new(),
             project_id: "p".into(),
             version_number: "1".into(),
             version_type: "release".into(),
@@ -562,5 +726,101 @@ mod tests {
         assert_eq!(loaders_for("mod", Loader::Vanilla, "1.20.1").len(), 4);
         assert_eq!(loaders_for("modpack", Loader::Forge, "").len(), 4);
         assert!(loaders_for("resourcepack", Loader::Forge, "1.20.1").is_empty());
+    }
+
+    #[test]
+    fn updates_that_break_the_game_wait() {
+        let card = |id: &str, version: &str, sodium: &str| {
+            let dir = std::env::temp_dir().join(format!("novacraft-needs-{}-{}-{}", std::process::id(), id, version));
+            std::fs::create_dir_all(&dir).unwrap();
+            let wants = if sodium.is_empty() { String::new() } else { format!(r#","depends":{{"sodium":"{}"}}"#, sodium) };
+            let text = format!(r#"{{"id":"{}","version":"{}"{}}}"#, id, version, wants);
+            std::fs::write(dir.join("fabric.mod.json"), text).unwrap();
+            let card = needs::read(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            card
+        };
+        let version: Version = serde_json::from_value(serde_json::json!({"project_id": "p", "files": []})).unwrap();
+        let new = |file: &str, c: Card| (file.to_string(), Picked { version: version.clone(), file: format!("nuovo-{}", file), card: Some(c) });
+        let left = |r: &[(String, Picked)]| r.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>();
+        let here = vec![("iris.jar".to_string(), card("iris", "1.6.4", "")), ("sodium.jar".to_string(), card("sodium", "0.4.10", ""))];
+
+        // Iris nuova vuole un Sodium che non c'è: resta quella di prima, il resto si aggiorna.
+        let mut ready = vec![new("iris.jar", card("iris", "1.6.11", "0.5.3")), new("altra.jar", card("altra", "2", ""))];
+        assert_eq!(keep_working(&here, &mut ready), ["iris vuole sodium 0.5.3, ma qui c'è la 0.4.10"]);
+        assert_eq!(left(&ready), ["altra.jar"]);
+        // Se arriva anche il Sodium giusto, si aggiornano insieme.
+        let mut ready = vec![new("iris.jar", card("iris", "1.6.11", "0.5.3")), new("sodium.jar", card("sodium", "0.5.3", ""))];
+        assert!(keep_working(&here, &mut ready).is_empty());
+        assert_eq!(ready.len(), 2);
+        // Un Sodium troppo nuovo per Iris aspetta lui, anche se Iris non cambia.
+        let here = vec![("iris.jar".to_string(), card("iris", "1.8", "0.6.x")), ("sodium.jar".to_string(), card("sodium", "0.6.1", ""))];
+        let mut ready = vec![new("sodium.jar", card("sodium", "0.7", ""))];
+        assert_eq!(keep_working(&here, &mut ready).len(), 1);
+        assert!(ready.is_empty());
+        // Una mod spenta non conta.
+        let mut ready = vec![new("sodium.jar.disabled", card("sodium", "0.7", ""))];
+        assert!(keep_working(&here, &mut ready).is_empty());
+    }
+
+    /// Le raccolte del launcher, su versioni e caricatori diversi, con le mod vere:
+    /// `NOVACRAFT_DATA=C:/prova cargo test --lib real_mods -- --ignored --nocapture`
+    #[test]
+    #[ignore = "scarica mod vere da Modrinth"]
+    fn real_mods_start_together() {
+        assert!(option_env!("NOVACRAFT_DATA").is_some(), "serve NOVACRAFT_DATA, per non toccare i dati veri");
+        const KITS: [(&str, &str); 12] = [
+            ("mod", "sodium"), ("mod", "lithium"), ("mod", "ferrite-core"), ("mod", "entityculling"), ("mod", "immediatelyfast"),
+            ("shader", "complementary-reimagined"), ("mod", "lambdynamiclights"), ("mod", "continuity"),
+            ("mod", "xaeros-minimap"), ("mod", "appleskin"), ("mod", "mouse-tweaks"), ("mod", "modmenu"),
+        ];
+        const FEW: [(&str, &str); 1] = [("mod", "iris")];
+        async fn check(name: &'static str, version: &'static str, loader: Loader, what: &'static [(&'static str, &'static str)]) -> Vec<String> {
+            let dir = utils::get_novacraft_dir().join("prove-mod").join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            for (kind, slug) in what {
+                match install(&dir, kind, slug, loader, version).await {
+                    Ok(r) => println!("{} {}: {:?} {:?}", name, slug, r.installed, r.warnings),
+                    Err(e) => println!("{} {}: NO, {}", name, slug, e),
+                }
+            }
+            let mods = needs::in_folder(&dir.join("mods"));
+            let cards: Vec<&Card> = mods.iter().map(|(_, c)| c).collect();
+            let clash = needs::clash(&cards, 0).map(|c| c.why);
+            assert!(clash.is_none(), "{}: {:?}", name, clash);
+            let updated = async {
+                let files: Vec<String> = updates(&dir, loader, version).await?.into_iter().map(|u| u.file).collect();
+                apply_updates(&dir, loader, version, &files).await
+            };
+            let r = updated.await.unwrap();
+            println!("{} aggiornate {} ferme {:?}", name, r.done, r.held);
+            let mods = needs::in_folder(&dir.join("mods"));
+            assert!(needs::clash(&mods.iter().map(|(_, c)| c).collect::<Vec<_>>(), 0).is_none(), "{} dopo gli aggiornamenti", name);
+            mods.into_iter().map(|(f, _)| f).collect()
+        }
+        tauri::async_runtime::block_on(async {
+            // Come sceglieva prima: l'ultima di ognuna, e il gioco non partiva.
+            let waiting = Waiting::new();
+            let mut old = Vec::new();
+            for slug in ["sodium", "iris"] {
+                old.push(waiting.fetch(&best_version(slug, "mod", Loader::Fabric, Some("1.20")).await.unwrap()).await.unwrap());
+            }
+            println!("PRIMA {:?}", old.iter().map(|p| &p.file).collect::<Vec<_>>());
+            println!("PRIMA {:?}", trouble(&[], &old[..1], &old[1]).expect("il problema non c'è più"));
+
+            let (a, b, _, _, _, _, _) = tokio::join!(
+                check("iris-1.20", "1.20", Loader::Fabric, &FEW),
+                check("raccolte-1.20", "1.20", Loader::Fabric, &KITS),
+                check("raccolte-1.20.1", "1.20.1", Loader::Fabric, &KITS),
+                check("raccolte-1.21.4", "1.21.4", Loader::Fabric, &KITS),
+                check("raccolte-26.4.1", "26.4.1", Loader::Fabric, &KITS),
+                check("quilt-1.21.1", "1.21.1", Loader::Quilt, &KITS),
+                check("neoforge-1.21.1", "1.21.1", Loader::NeoForge, &KITS),
+            );
+            for files in [a, b] {
+                assert!(files.iter().any(|f| f == "iris-mc1.20-1.6.4.jar"), "{:?}", files);
+                assert!(files.iter().any(|f| f.starts_with("sodium-fabric-mc1.20-0.4.10")), "{:?}", files);
+            }
+        });
     }
 }

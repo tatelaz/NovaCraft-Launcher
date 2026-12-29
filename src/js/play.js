@@ -100,6 +100,7 @@ export async function enterWorld(world) {
 const CAUSES = {
   memory: ['È finita la memoria', 'Minecraft ha usato tutta la memoria che gli era stata data. Aumentala nelle opzioni dell’isola, oppure togli qualche mod.'],
   'missing-mod': ['Manca una mod', 'Una delle mod ne vuole un’altra che non c’è, o una versione diversa.'],
+  'wrong-version': ['Due mod vogliono versioni diverse', 'Elimina la prima delle due e aggiungila di nuovo da Mod: NovaCraft sceglie una versione che va d’accordo con le altre.'],
   'bad-mods': ['Due mod non vanno d’accordo', 'Una mod non funziona con questa versione di Minecraft o con le altre. Prova a spegnere l’ultima che hai aggiunto.'],
   graphics: ['Mancano i driver video', 'Minecraft non riesce a usare la scheda video di questo computer. Vanno installati i suoi driver: dal sito di chi la produce (Intel, AMD o NVIDIA), oppure da Windows Update, fra gli aggiornamenti facoltativi. Poi riavvia il PC.'],
 };
@@ -138,7 +139,7 @@ export function report(exit) {
       button('Copia dettagli', { onclick: () => navigator.clipboard.writeText(`${exit.detail}\n\n${exit.log}`).then(() => toast('Copiato'), () => {}) }),
       exit.crashReport && button('Cartella dei report', { onclick: () => invoke('open_folder', { id: exit.profileId, folder: 'crash-reports' }).catch(failed('Cartella non aperta')) }),
       exit.cause === 'graphics' && !isMac && button('Apri Windows Update', { kind: 'go', onclick: () => openWeb('ms-settings:windowsupdate-optionalupdates') }),
-      ['missing-mod', 'bad-mods'].includes(exit.cause) ? button('Vai alle mod', { kind: 'go', onclick: go('mods-installed') }) : button('Ho capito', { kind: 'go', onclick: () => close() }),
+      ['missing-mod', 'wrong-version', 'bad-mods'].includes(exit.cause) ? button('Vai alle mod', { kind: 'go', onclick: go('mods-installed') }) : button('Ho capito', { kind: 'go', onclick: () => close() }),
     ]
   );
 }

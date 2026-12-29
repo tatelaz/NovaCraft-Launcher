@@ -309,13 +309,13 @@ pub async fn content_update(
     session: State<'_, Session>,
     id: String,
     files: Vec<String>,
-) -> Res<usize> {
+) -> Res<modrinth::Updated> {
     let at = place(&app, &id)?;
-    let done = modrinth::apply_updates(&at.dir, at.loader, &at.version, &files).await?;
-    if done > 0 {
+    let result = modrinth::apply_updates(&at.dir, at.loader, &at.version, &files).await?;
+    if result.done > 0 {
         unpin_loader(&session, &id);
     }
-    Ok(done)
+    Ok(result)
 }
 
 /// Installa un modpack in un'isola tutta sua. `project` è un modpack di

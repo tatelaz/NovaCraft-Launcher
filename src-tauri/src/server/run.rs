@@ -579,6 +579,7 @@ fn why(lines: &[&str]) -> String {
     match explain(lines.iter().copied()) {
         ("memory", _) => "È finita la memoria: dagliene di più nelle opzioni del server.".into(),
         ("missing-mod", d) => format!("Manca una mod: {}", d),
+        ("wrong-version", d) => format!("Due mod vogliono versioni diverse: {}", d),
         ("bad-mods", d) => format!("Una mod non va d'accordo con le altre: {}", d),
         _ => lines
             .iter()
