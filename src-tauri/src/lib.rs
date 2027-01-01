@@ -54,6 +54,7 @@ pub fn run() {
         })
         .setup(|app| {
             listen_to_links(app.handle());
+            session::forget_unfinished(app.handle());
             let app = app.handle().clone();
             std::thread::spawn(move || {
                 files::housekeeping();
@@ -84,6 +85,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::boot,
+            commands::store_get,
             commands::window_ready,
             commands::take_exit,
             commands::import_legacy,
@@ -93,6 +95,8 @@ pub fn run() {
             commands::select_profile,
             commands::remove_profile,
             commands::restore_profile,
+            commands::lost_islands,
+            commands::forget_island,
             commands::profile_summary,
             commands::versions,
             commands::loaders_available,
@@ -109,8 +113,13 @@ pub fn run() {
             commands::content_remove,
             commands::content_updates,
             commands::content_update,
+            commands::content_follow,
             commands::modpack_install,
             commands::world_list,
+            commands::world_remove,
+            commands::world_zip,
+            commands::world_offers,
+            commands::world_bring,
             commands::world_backup,
             commands::world_copies,
             commands::world_restore,
@@ -129,6 +138,7 @@ pub fn run() {
             commands::skin_remove,
             commands::java_status,
             commands::storage,
+            commands::empty_trash,
             commands::remove_versions,
             commands::update_check,
             commands::update_install,

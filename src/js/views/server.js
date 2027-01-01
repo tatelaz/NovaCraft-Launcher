@@ -2,7 +2,8 @@
 
 import { invoke } from '../api.js';
 import { scene, thumbInto } from '../scene.js';
-import { activeServer, askInvite, closeOldDoors, hasAddons, hasPlugins, hidePeople, isLive, joinRelay, passServer, relayOf, selectServer, servers, showPeople, softwareName, startServer, stopServer } from '../server.js';
+import { activeServer, askInvite, closeOldDoors, entering, hasAddons, hasPlugins, hidePeople, isLive, joinRelay, passServer, relayOf, selectServer, servers, showPeople, softwareName, startServer, stopServer } from '../server.js';
+import { progressText } from '../play.js';
 import { emit, on, reloadStore, state } from '../state.js';
 import { ago, button, bytes, duration, failed, fill, h, ico, toast } from '../ui/dom.js';
 import { openFriends } from './friends.js';
@@ -72,13 +73,12 @@ export function serverHome(page) {
         return [h('div.progress', { role: 'progressbar', 'aria-label': 'Preparazione del server' }, bar, pct), button('Annulla', { icon: 'close', onclick: stopServer }), text];
       }
       case 'starting':
-        return [h('div.playing.wait', h('strong', 'Si accende…'), h('span', 'Prepara il mondo')), button('Console', { icon: 'terminal', onclick: () => emit('go', 'server-console') })];
+        return [h('div.playing.wait', h('strong', 'Si accende…'), h('span', 'Prepara il mondo')), button('Annulla', { icon: 'close', onclick: stopServer }), button('Console', { icon: 'terminal', onclick: () => emit('go', 'server-console') })];
       case 'stopping':
-        return [h('div.playing.wait', h('strong', 'Si spegne…'), h('span', relay ? 'Salva il mondo e lo passa agli amici' : 'Salva il mondo'))];
+        return [h('div.playing.wait', h('strong', 'Si spegne…'), h('span', !l.link ? 'Finisce di prepararsi, poi si ferma' : relay ? 'Salva il mondo e lo passa agli amici' : 'Salva il mondo'))];
       case 'on': {
-        const inside = l.players.includes(state.settings.username) || state.game.status !== 'idle';
         return [
-          inside ? h('div.playing', h('strong', state.game.status === 'preparing' ? 'Preparo il gioco' : 'Sei dentro'), h('span', state.game.status === 'preparing' ? 'Un attimo solo' : 'Buon divertimento')) : h('button.play', { type: 'button', onclick: () => enter(s) }, ico('play', 3), h('span', 'Entra')),
+          ...enterPart(s),
           button('Spegni', { icon: 'stop', onclick: stopServer }),
           relay?.near.length > 0 && button(`Passa a ${relay.near[0].name}`, { icon: 'right', title: relay.near[0].synced ? 'Ha già il mondo aggiornato' : 'Sta ancora ricevendo il mondo', onclick: () => passServer(s, relay.near[0]) }),
         ];
@@ -86,6 +86,21 @@ export function serverHome(page) {
       default:
         return [h('button.play', { type: 'button', onclick: () => startServer(s) }, ico('play', 3), h('span', 'Accendi'))];
     }
+  }
+
+  /** Dentro, per strada, oppure occupato a giocare da un'altra parte. */
+  function enterPart(s) {
+    const { game } = state;
+    const box = (title, text, wait) => h('div.playing', { class: wait ? 'wait' : '' }, h('strong', title), text);
+    if (servers.live.players.includes(state.settings.username)) return [box('Sei dentro', h('span', 'Buon divertimento'))];
+    if (entering.id === s.id && game.status !== 'running') {
+      const text = h('span', progressText());
+      live = { game: text };
+      return [box('Preparo il gioco', text, true), button('Annulla', { icon: 'close', onclick: () => invoke('cancel') })];
+    }
+    if (game.status === 'running' && (game.profileId === s.island || entering.id === s.id)) return [box('Minecraft è aperto', h('span', 'Se resti fuori, chiudilo e premi Entra'), true)];
+    const play = h('button.play', { type: 'button', disabled: game.status !== 'idle', onclick: () => enter(s) }, ico('play', 3), h('span', 'Entra'));
+    return [play, game.status !== 'idle' && h('p.what', { style: { order: 1 } }, game.status === 'running' ? 'Stai giocando su un’altra isola: chiudi Minecraft, poi entra da qui.' : 'Sto preparando un’altra isola: un attimo solo.')];
   }
 
   function note(s) {
@@ -127,6 +142,9 @@ export function serverHome(page) {
     button('Console', { icon: 'terminal', kind: 'small', onclick: () => emit('go', 'server-console') }));
 
   async function enter(s) {
+    if (entering.id) return;
+    entering.id = s.id;
+    draw();
     try {
       const p = await invoke('server_enter', { id: s.id });
       await reloadStore();
@@ -134,10 +152,12 @@ export function serverHome(page) {
     } catch (e) {
       if (e !== 'annullato') failed('Non riesco a entrare')(e);
     }
+    entering.id = '';
+    emit('servers');
   }
 
   function drawProgress() {
-    if (!live) return;
+    if (!live?.bar) return;
     const { phase, done, total } = servers.progress;
     const f = phase === 'download' && total ? Math.min(0.99, done / total) : phase === 'check' ? 0 : 1;
     live.bar.style.transform = `scaleX(${f})`;
@@ -181,6 +201,7 @@ export function serverHome(page) {
     on('phase', drawDock),
     on('game', draw),
     on('server-progress', drawProgress),
+    on('progress', () => live?.game && (live.game.textContent = progressText())),
     on('live', () => {
       // Si ridisegna tutto solo se è cambiato qualcosa che si vede qui.
       const l = servers.live;

@@ -3,7 +3,7 @@
 import { invoke, isMac, listen, openWeb } from './api.js';
 import { loaderName } from './loaders.js';
 import { scene } from './scene.js';
-import { active, emit, reloadStore, state } from './state.js';
+import { active, emit, profileOf, reloadStore, state } from './state.js';
 import { button, bytes, confirm, dialog, duration, explain, failed, h, plural, toast } from './ui/dom.js';
 import { crashBox } from './views/feedback.js';
 
@@ -35,6 +35,7 @@ export async function startListening() {
 /** Quanto manca, da 0 a 1. */
 export function fraction() {
   const { phase, done, total } = state.progress;
+  if (phase === 'mods') return total ? done / total : 0;
   if (phase === 'finish' || phase === 'loader') return 1;
   if (!total) return 0;
   return Math.max(state.floor || 0, Math.min(0.99, done / total));
@@ -54,6 +55,7 @@ export function progressText() {
   if (phase === 'check') return 'Controllo che ci sia tutto…';
   if (phase === 'loader') return `Installo ${loaderName(state.profiles.find((p) => p.id === state.game.profileId)?.loader)}: ci vuole un attimo, ma solo la prima volta.`;
   if (phase === 'finish') return 'Ultimi ritocchi…';
+  if (phase === 'mods') return `Porto le mod alla ${profileOf(state.game.profileId)?.version}: ${done} di ${total}.`;
   const parts = [`${bytes(done)} di ${bytes(total)}`];
   if (speed > 50000) {
     parts.push(`${bytes(speed)} al secondo`);

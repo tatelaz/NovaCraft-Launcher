@@ -34,10 +34,22 @@ export function applyStore(store) {
   state.active = store.active;
 }
 
+const only = (from, keys) => Object.fromEntries(keys.map((k) => [k, from[k]]));
+
+/** Si vede subito, e se non si riesce a salvare torna com'era. */
 export async function saveSettings(patch) {
+  const keys = Object.keys(patch);
+  const before = only(state.settings, keys);
   state.settings = { ...state.settings, ...patch };
   emit('settings', patch);
-  state.settings = await invoke('save_settings', { settings: state.settings });
+  try {
+    // Solo le voci cambiate: intanto può esserne stata toccata un'altra.
+    state.settings = { ...state.settings, ...only(await invoke('save_settings', { patch }), keys) };
+  } catch (e) {
+    state.settings = { ...state.settings, ...before };
+    emit('settings', before);
+    throw e;
+  }
 }
 
 export async function select(id) {
@@ -56,14 +68,15 @@ export async function updateProfile(id, patch) {
 }
 
 export async function reloadStore() {
-  const { store } = await invoke('boot');
-  applyStore(store);
+  applyStore(await invoke('store_get'));
   emit('profiles');
   emit('active');
 }
 
 /** Le isole da mostrare: quelle per entrare nei propri server restano dietro le quinte. */
 export const islands = () => state.profiles.filter((p) => !p.hidden);
+
+export const profileOf = (id) => state.profiles.find((p) => p.id === id);
 
 /** L'ultima versione stabile di Minecraft. */
 export const latestRelease = () => state.versions.find((v) => v.kind === 'release')?.id || '';

@@ -1,6 +1,7 @@
 // Aggiornamenti del launcher: si cercano da soli e si installano in un attimo.
 
 import { invoke } from './api.js';
+import { servers } from './server.js';
 import { emit, state } from './state.js';
 import { button, dialog, failed, h, toast } from './ui/dom.js';
 
@@ -17,6 +18,8 @@ const notesList = (notes) => {
 };
 
 async function install() {
+  // Il server vive dentro il launcher: aggiornandosi lo si chiuderebbe di colpo.
+  if (servers.live.status !== 'off') return void toast('Prima spegni il server: per aggiornarmi devo chiudermi, e si fermerebbe anche lui.');
   document.body.append(h('div.updating', h('div', h('strong', 'Mi aggiorno'), h('p', `Arriva la ${update.ready.version}: riapro da solo fra qualche secondo.`))));
   // Il tempo di leggere cosa sta succedendo.
   await new Promise((r) => setTimeout(r, 1200));

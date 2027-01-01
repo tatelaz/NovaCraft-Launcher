@@ -12,6 +12,8 @@ Backend in Rust con **Tauri v2**, interfaccia in HTML/CSS/JavaScript senza frame
 - **Mappa del mondo** vista dall'alto, senza aprire il gioco. Cliccando un punto lo si può far diventare l'isola.
 - Scarica e avvia qualsiasi versione di Minecraft, anche **senza internet** se è già installata. Il Java giusto arriva da solo.
 - **Continua**: entra direttamente nell'ultimo mondo giocato (dalla 1.20).
+- **Porta i tuoi mondi**: dal Minecraft ufficiale o da un'altra isola con un clic, oppure trascinando la cartella o lo zip. Dai tre puntini di un mondo se ne fa uno zip da mandare, o lo si elimina.
+- **Cambi versione e le mod ti seguono**: ognuna passa a quella giusta per il nuovo Minecraft (o per il nuovo tipo di mod). Quelle che lì non esistono si spengono, e tornano se l'isola cambia ancora.
 - **Fabric, Forge, NeoForge e Quilt**: si sceglie nel pannello dell'isola e si installano da soli. Forge va dalla 1.7.10 a oggi (più la 1.6.4), NeoForge dalla 1.20.1, Fabric e Quilt dalla 1.14.
 - **Mod, shader, texture e modpack** da Modrinth, con dipendenze, aggiornamenti e raccolte pronte ("Più fluido", "Più bello", "Più comodo"). La ricerca mostra solo ciò che funziona su quell'isola; se non ha ancora un tipo di mod, lo decide la prima che aggiungi.
 - **Trascina e rilascia**: mod, shader, texture, mondi in zip, modpack `.mrpack` e skin finiscono al posto giusto da soli.
@@ -21,7 +23,7 @@ Backend in Rust con **Tauri v2**, interfaccia in HTML/CSS/JavaScript senza frame
 - **Se il gioco non parte lo aggiusta da solo**: aggiunge la mod che manca, cambia versione a quelle che litigano, dà più memoria, spegne quella che fa cadere tutto, e riprova finché va ([come](#il-dottore)). Se non ci riesce rimette tutto com'era e spiega la causa in parole semplici.
 - **Server per gli amici in un clic**, gratis e senza toccare il router ([come funziona](#i-server)).
 - **Segnalazioni dal launcher**: in Impostazioni o nella finestra di un crash, senza account e senza aprire siti ([cosa viene inviato](#segnalazioni)).
-- Tutto ciò che si elimina si può annullare.
+- Tutto ciò che si elimina si può annullare. Le isole tolte si ritrovano in Impostazioni, dove si vede anche quanto occupano e si svuota il cestino.
 - **Si aggiorna da solo**: quando esce una versione nuova la installa all'avvio in pochi secondi e racconta le novità.
 - Chi arriva dal **vecchio NovaCraft** ritrova profili, mondi, mod, foto e nome: basta installare quello nuovo sopra.
 
@@ -145,6 +147,8 @@ Tutto in `%APPDATA%\NovaCraft` (Windows) o `~/Library/Application Support/NovaCr
 | `src-tauri/src/minecraft/doctor.rs` | aggiusta da solo i crash; `needs.rs` legge che cosa vogliono le mod |
 | `src-tauri/src/minecraft/anvil.rs` | legge i mondi: dov'è casa, il pezzo per l'isola, la mappa |
 | `src-tauri/src/copies.rs` | le copie a pezzi, di mondi e server |
+| `src-tauri/src/minecraft/worlds.rs` | elenco dei mondi, e come si portano da un posto all'altro |
+| `src-tauri/src/minecraft/modrinth.rs` | cerca, installa e aggiorna le mod; `follow_version` le porta su un altro Minecraft |
 | `src-tauri/src/minecraft/install.rs` | controllo e download dei file |
 | `src-tauri/src/minecraft/loader.rs` | i caricatori di mod: `fabric.rs` (con Quilt) e `forge.rs` (con NeoForge) |
 | `src-tauri/src/server/` | i server: `software.rs` (i programmi), `setup.rs` (preset, mod, copie), `run.rs` (accensione e registro), `link.rs` e `visit.rs` (il ponte: chi ospita e chi entra), `invite.rs` (il link), `relay.rs` (la staffetta) |

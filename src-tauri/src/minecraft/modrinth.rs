@@ -1,15 +1,17 @@
 //! Modrinth: cerca e installa mod, shader, texture e modpack.
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use super::content::{self, folder_for};
-use super::downloader::{self, get_json, http_client};
+use super::downloader::{self, get_json, http_client, Tracker};
 use super::loader::{self, Loader};
 use super::needs::{self, Card};
-use crate::{files, utils};
+use crate::{copies, files, utils};
 
 const API: &str = "https://api.modrinth.com/v2";
 const WHO: &str = "Modrinth";
@@ -834,6 +836,159 @@ pub async fn apply_updates(
     Ok(result)
 }
 
+// ---------- Quando un'isola cambia Minecraft ----------
+
+/// Le mod ferme perché per questo Minecraft non esistono. Si segnano, così se l'isola
+/// cambia ancora si riprovano: quelle spente da chi gioca invece restano spente.
+const PARKED: &str = "novacraft-ferme.json";
+
+/// Com'è andato il trasloco delle mod.
+#[derive(Serialize, Default, Debug)]
+pub struct Moved {
+    /// Quante hanno cambiato versione, e quante andavano già bene.
+    pub changed: usize,
+    pub kept: usize,
+    /// I nomi di quelle che qui non esistono: spente, non eliminate.
+    pub off: Vec<String>,
+}
+
+/// Che cosa fare di una mod quando cambia il Minecraft dell'isola.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Keep,
+    Swap,
+    Off,
+}
+
+/// `now`: la versione che c'è va bene qui (`None` se Modrinth non la conosce). `newer`: ce
+/// n'è una adatta. `readable`: il file, letto da noi, dice di essere per questo caricatore.
+fn fate(now: Option<bool>, newer: bool, readable: bool) -> Fate {
+    match now {
+        Some(true) => Fate::Keep,
+        _ if newer => Fate::Swap,
+        // Una mod presa altrove: nel dubbio resta, e se non parte ci pensa il dottore.
+        None if readable => Fate::Keep,
+        _ => Fate::Off,
+    }
+}
+
+/// L'isola ha cambiato Minecraft, o tipo di mod: ogni mod prende la versione giusta, e
+/// quelle che non ce l'hanno si spengono. Prima si scarica tutto, poi si tocca la cartella:
+/// annullando a metà, o senza internet, resta com'era.
+pub async fn follow_version(game_dir: &Path, loader: Loader, game_version: &str, tracker: &Arc<Tracker>) -> Result<Moved, String> {
+    let mods_dir = game_dir.join("mods");
+    let parked: Vec<String> =
+        std::fs::read_to_string(game_dir.join(PARKED)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut ours = content::hashes(&mods_dir).await;
+    ours.retain(|_, file| content::is_mod_file(file) || parked.contains(file));
+    let mut moved = Moved::default();
+    if ours.is_empty() || loader == Loader::Vanilla {
+        return Ok(moved);
+    }
+    tracker.phase("mods");
+    tracker.expect(ours.len() as u64);
+    let loaders = loaders_for("mod", loader, game_version);
+    let right = |v: &Version| fits(v, &loaders) && v.game_versions.iter().any(|g| g == game_version);
+    let hashes: Vec<&String> = ours.keys().collect();
+    let asked = serde_json::json!({ "hashes": hashes, "algorithm": "sha1" });
+    let wanted = serde_json::json!({ "hashes": hashes, "algorithm": "sha1", "loaders": loaders, "game_versions": [game_version] });
+    let (known, latest) = tokio::try_join!(
+        post::<HashMap<String, Version>>("version_files", asked),
+        post::<HashMap<String, Version>>("version_files/update", wanted)
+    )?;
+
+    let (mut swap, mut wake, mut off) = (Vec::new(), Vec::new(), Vec::new());
+    for (hash, file) in &ours {
+        let newer = latest.get(hash).filter(|v| right(v));
+        let made_for = content::mod_loaders(&mods_dir.join(file));
+        let readable = made_for.is_empty() || made_for.iter().any(|l| loader.runs(game_version).contains(l));
+        match fate(known.get(hash).map(right), newer.is_some(), readable) {
+            Fate::Swap => swap.push((file.clone(), newer.expect("appena vista").clone())),
+            Fate::Off => off.push(file.clone()),
+            Fate::Keep => {
+                moved.kept += 1;
+                if !content::is_mod_file(file) {
+                    wake.push(file.clone()); // era ferma, e qui torna a funzionare
+                }
+            }
+        }
+    }
+    tracker.add((ours.len() - swap.len()) as u64);
+    let waiting = Waiting::new();
+    let mut ready: Vec<(String, Picked)> = Vec::new();
+    {
+        let mut arriving = stream::iter(swap)
+            .map(|(file, v)| {
+                let waiting = &waiting;
+                async move { waiting.fetch(&v).await.map(|p| (file, p)) }
+            })
+            .buffer_unordered(6);
+        while let Some(one) = arriving.next().await {
+            ready.push(one?);
+            tracker.add(1);
+        }
+    }
+
+    // Da qui in poi si tocca la cartella. Una mod che si spegne si porta via i suoi blocchi:
+    // prima una copia dei mondi.
+    if off.iter().any(|f| content::is_mod_file(f)) {
+        let dir = game_dir.to_path_buf();
+        let _ = tauri::async_runtime::spawn_blocking(move || copies::catch_up(&dir, &|| false)).await;
+    }
+    let mut needed: Vec<String> = Vec::new();
+    for (file, new) in ready {
+        if new.file != file {
+            files::trash(&mods_dir.join(&file))?;
+        }
+        waiting.place(&new.file, &mods_dir)?;
+        moved.changed += 1;
+        // Un file solo per più caricatori elenca anche ciò che serve agli altri.
+        if new.version.loaders.iter().all(|l| loaders.contains(&l.as_str())) {
+            needed.extend(new.version.dependencies.iter().filter(|d| d.dependency_type == "required").filter_map(|d| d.project_id.clone()));
+        }
+    }
+    for file in wake {
+        let _ = content::toggle(game_dir, "mod", &file);
+    }
+    let mut still = Vec::new();
+    let mut gone: Vec<Card> = Vec::new();
+    for file in off {
+        if !content::is_mod_file(&file) {
+            still.push(file); // era già ferma
+            continue;
+        }
+        let card = needs::read(&mods_dir.join(&file));
+        if let Ok(now) = content::toggle(game_dir, "mod", &file) {
+            moved.off.push(card.as_ref().map_or(file, |c| c.name().to_string()));
+            still.push(now);
+            gone.extend(card);
+        }
+    }
+    // Chi aveva bisogno di una di quelle spente non partirebbe.
+    while let Some(card) = gone.pop() {
+        for (file, other) in needs::in_folder(&mods_dir).into_iter().filter(|(_, c)| c.needs_mod(&card)) {
+            if let Ok(now) = content::toggle(game_dir, "mod", &file) {
+                moved.off.push(other.name().to_string());
+                still.push(now);
+                gone.push(other);
+            }
+        }
+    }
+    downloader::write_atomic(&game_dir.join(PARKED), serde_json::to_string(&still).unwrap_or_default().as_bytes())?;
+    loader::mods_changed(loader, game_version);
+
+    // La versione nuova di una mod può volerne un'altra che prima non serviva.
+    let mut installed = installed_projects(&mods_dir).await;
+    let mut report = InstallReport::default();
+    for project in needed {
+        if !installed.contains_key(&project) {
+            let _ = install_mod_tree(&project, loader, game_version, &mods_dir, &mut installed, &mut report, false).await;
+        }
+    }
+    make_peace(game_dir, loader, game_version, true).await;
+    Ok(moved)
+}
+
 /// Toglie dagli aggiornamenti quelli che romperebbero il gioco, e dice perché.
 fn keep_working(here: &[(String, Card)], ready: &mut Vec<(String, Picked)>) -> Vec<String> {
     let mut held = Vec::new();
@@ -878,6 +1033,44 @@ mod tests {
         assert!(fits(&v("forgified-fabric-api-1.jar", &["neoforge"]), &["neoforge"]));
         assert!(!fits(&v("jei-neoforge.jar", &["neoforge"]), &["forge"]));
         assert!(fits(&v("bello.zip", &["iris"]), &["iris", "optifine"]));
+    }
+
+    #[test]
+    fn mods_follow_their_island() {
+        assert_eq!(fate(Some(true), true, true), Fate::Keep); // va già bene: non si tocca
+        assert_eq!(fate(Some(false), true, true), Fate::Swap);
+        assert_eq!(fate(Some(false), false, true), Fate::Off);
+        // Sconosciuta a Modrinth: decide quello che c'è scritto nel file
+        assert_eq!(fate(None, false, true), Fate::Keep);
+        assert_eq!(fate(None, false, false), Fate::Off);
+    }
+
+    /// Un'isola vera che cambia Minecraft due volte:
+    /// `NOVACRAFT_DATA=C:/prova cargo test --lib island_moves -- --ignored --nocapture`
+    #[test]
+    #[ignore = "scarica mod vere da Modrinth"]
+    fn island_moves_and_comes_back() {
+        assert!(option_env!("NOVACRAFT_DATA").is_some(), "serve NOVACRAFT_DATA, per non toccare i dati veri");
+        tauri::async_runtime::block_on(async {
+            let dir = utils::get_novacraft_dir().join("prove-trasloco");
+            let _ = std::fs::remove_dir_all(&dir);
+            for slug in ["sodium", "iris", "lithium", "modmenu"] {
+                install(&dir, "mod", slug, Loader::Fabric, "1.20.1").await.unwrap();
+            }
+            let on = || needs::in_folder(&dir.join("mods")).into_iter().map(|(f, _)| f).collect::<std::collections::BTreeSet<_>>();
+            let first = on();
+            println!("1.20.1 {:?}", first);
+            content::toggle(&dir, "mod", first.iter().find(|f| f.contains("modmenu")).unwrap()).unwrap(); // spenta da chi gioca
+            for (version, loader) in [("1.21.1", Loader::Fabric), ("1.21.1", Loader::NeoForge), ("1.20.1", Loader::Fabric)] {
+                let moved = follow_version(&dir, loader, version, &Tracker::new()).await.unwrap();
+                println!("{} {}: {:?}\n   {:?}", loader.name(), version, moved, on());
+                let here = needs::in_folder(&dir.join("mods"));
+                assert!(needs::clash(&here.iter().map(|(_, c)| c).collect::<Vec<_>>(), 0).is_none());
+                assert!(!on().iter().any(|f| f.contains("modmenu")), "quella spenta a mano resta spenta");
+            }
+            let again = follow_version(&dir, Loader::Fabric, "1.20.1", &Tracker::new()).await.unwrap();
+            assert_eq!((again.changed, again.off.len()), (0, 0), "se va già tutto bene non si tocca niente");
+        });
     }
 
     #[test]

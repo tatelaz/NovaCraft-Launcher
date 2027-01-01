@@ -46,6 +46,9 @@ pub struct Profile {
     /// Il terreno fatto da chi gioca (o preso da un suo mondo): sta in `isole/`, e
     /// questo numero cresce a ogni modifica. 0 = quello inventato da ambiente e seme.
     pub land: u32,
+    /// Ci sta ancora arrivando dentro un modpack: se il launcher si chiude a metà, al
+    /// prossimo avvio se ne va (`drop_unfinished`), invece di sembrare pronta.
+    pub unfinished: bool,
 }
 
 impl Default for Profile {
@@ -65,6 +68,7 @@ impl Default for Profile {
             invite: String::new(),
             hidden: false,
             land: 0,
+            unfinished: false,
         }
     }
 }
@@ -177,6 +181,16 @@ pub struct Store {
     pub settings: Settings,
     pub active: String,
     pub profiles: Vec<Profile>,
+    /// Le isole tolte dall'elenco: la loro cartella c'è ancora, e si possono rimettere.
+    pub removed: Vec<Removed>,
+}
+
+/// Un'isola tolta, e quando.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Removed {
+    pub profile: Profile,
+    pub when: u64,
 }
 
 impl Default for Store {
@@ -189,6 +203,7 @@ impl Default for Store {
             settings: Settings::default(),
             active: "default".into(),
             profiles: vec![Profile::default()],
+            removed: Vec::new(),
         }
     }
 }
@@ -229,6 +244,46 @@ impl Store {
     pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(&store_path(), text.as_bytes())
+    }
+
+    /// Cambia solo le impostazioni indicate. La pagina non rimanda tutto il resto: intanto
+    /// può essere cambiato qui, e tornerebbe indietro.
+    pub fn change_settings(&mut self, patch: &Value) -> Result<Settings, String> {
+        let mut merged = serde_json::to_value(&self.settings).map_err(|e| e.to_string())?;
+        for (key, value) in patch.as_object().into_iter().flatten().filter(|(k, _)| *k != "recentNames") {
+            merged[key] = value.clone();
+        }
+        let mut settings: Settings = serde_json::from_value(merged).map_err(|e| format!("Impostazione non valida: {}", e))?;
+        settings.sanitize();
+        let before = std::mem::replace(&mut self.settings, settings);
+        self.save().inspect_err(|_| self.settings = before)?;
+        Ok(self.settings.clone())
+    }
+
+    /// Toglie un'isola dall'elenco, ricordandosela. I suoi file non si toccano.
+    pub fn remove(&mut self, id: &str) -> Result<Profile, String> {
+        let profile = self.profile(id)?.clone();
+        self.profiles.retain(|p| p.id != id);
+        self.removed.retain(|r| r.profile.id != id);
+        self.removed.push(Removed { profile: profile.clone(), when: now_ms() });
+        self.normalize();
+        Ok(profile)
+    }
+
+    /// Rimette un'isola tolta, com'era.
+    pub fn bring_back(&mut self, id: &str) -> Option<&mut Profile> {
+        let at = self.removed.iter().position(|r| r.profile.id == id)?;
+        let profile = self.removed.remove(at).profile;
+        self.profiles.push(profile);
+        self.profiles.last_mut()
+    }
+
+    /// Le isole rimaste a metà dall'ultima volta. Le toglie e dice quali erano.
+    pub fn drop_unfinished(&mut self) -> Vec<Profile> {
+        let (gone, good) = std::mem::take(&mut self.profiles).into_iter().partition(|p| p.unfinished);
+        self.profiles = good;
+        self.normalize();
+        gone
     }
 
     /// Le novità da raccontare, se questa è la prima apertura dopo un aggiornamento.
@@ -509,6 +564,24 @@ mod tests {
         s.profiles[0].loader_version = "../../x".into();
         s.normalize();
         assert_eq!(s.profiles[0].loader_version, "");
+    }
+
+    #[test]
+    fn removed_islands_can_come_back() {
+        let mut s = Store::default();
+        s.profiles.push(Profile { id: "a".into(), name: "PvP".into(), ..Profile::default() });
+        s.profiles.push(Profile { id: "b".into(), unfinished: true, ..Profile::default() });
+        s.active = "b".into();
+        assert_eq!(s.drop_unfinished().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(s.active, "default");
+        s.active = "a".into();
+        assert_eq!(s.remove("a").unwrap().name, "PvP");
+        assert_eq!((s.active.as_str(), s.profiles.len(), s.removed.len()), ("default", 1, 1));
+        assert!(s.remove("a").is_err() && s.bring_back("boh").is_none());
+        assert_eq!(s.bring_back("a").unwrap().name, "PvP");
+        assert_eq!((s.profiles.len(), s.removed.len()), (2, 0));
+        // Un file scritto dalle versioni di prima si legge lo stesso
+        assert!(serde_json::from_str::<Store>(r#"{"active":"default"}"#).unwrap().removed.is_empty());
     }
 
     #[test]

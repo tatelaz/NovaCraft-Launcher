@@ -263,6 +263,22 @@ pub fn open_in_file_manager(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Apre la cartella di un file, col file già selezionato.
+pub fn reveal(file: &Path) -> Result<(), String> {
+    let file = plain_path(file);
+    #[cfg(windows)]
+    let opened = {
+        use std::os::windows::process::CommandExt;
+        // Explorer vuole le virgolette solo intorno al percorso.
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let opened = std::process::Command::new("open").arg("-R").arg(&file).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opened = std::process::Command::new("xdg-open").arg(file.parent().unwrap_or(&file)).spawn();
+    opened.map(|_| ()).map_err(|e| format!("Impossibile aprire la cartella: {}", e))
+}
+
 /// Every Java installation we can find on this computer (system ones, not the
 /// runtimes NovaCraft downloads), without duplicates.
 pub fn find_java_candidates() -> Vec<String> {

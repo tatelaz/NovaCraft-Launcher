@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::minecraft::downloader::write_atomic;
+use crate::minecraft::session::lock;
 use crate::store::now_ms;
 use crate::utils;
 
@@ -20,6 +22,8 @@ const PIECES: &str = "pezzi";
 /// Un file toccato da così poco potrebbe cambiare ancora nello stesso istante.
 const FRESH_MS: u64 = 2500;
 const DAY: u64 = 24 * 60 * 60 * 1000;
+/// Un pezzo messo da parte da così poco può essere di una copia non ancora finita.
+const BUSY_MS: u64 = 60 * 60 * 1000;
 /// Sotto questo spazio libero non si fanno copie da soli.
 const SPARE: u64 = 4 << 30;
 
@@ -213,6 +217,10 @@ impl Shelf {
     /// le ultime 3, una al giorno per una settimana, una a settimana per un mese.
     /// Quelle chieste da una persona restano (le ultime 10).
     pub fn tidy(&self) {
+        self.tidy_settled(BUSY_MS);
+    }
+
+    fn tidy_settled(&self, settled: u64) {
         let all = self.list();
         let now = now_ms();
         let mut keep: HashSet<u64> = all.iter().take(3).map(|c| c.time).collect();
@@ -235,7 +243,8 @@ impl Shelf {
         let used: HashSet<&str> = all.iter().filter(|c| keep.contains(&c.time)).flat_map(|c| c.files.iter().map(|f| f.hash.as_str())).collect();
         for folder in std::fs::read_dir(self.0.join(PIECES)).into_iter().flatten().flatten() {
             for piece in std::fs::read_dir(folder.path()).into_iter().flatten().flatten() {
-                if !used.contains(piece.file_name().to_string_lossy().as_ref()) {
+                let old = || piece.metadata().is_ok_and(|m| utils::modified_ms(&m) + settled <= now);
+                if !used.contains(piece.file_name().to_string_lossy().as_ref()) && old() {
                     let _ = std::fs::remove_file(piece.path());
                 }
             }
@@ -275,12 +284,17 @@ fn not_world(path: &str) -> bool {
     path == "session.lock"
 }
 
+/// Un lavoro alla volta sulle copie dei mondi: chi fa ordine butta i pezzi che nessuna
+/// copia nomina, e toglierebbe quelli di un'altra ancora a metà.
+static ONE: Mutex<()> = Mutex::new(());
+
 pub fn take_world(game_dir: &Path, folder: &str, why: &str, stop: &dyn Fn() -> bool) -> Result<Copy, String> {
     let folder = utils::bare_file_name(folder)?;
     let world = game_dir.join("saves").join(&folder);
     if !world.join("level.dat").is_file() {
         return Err("Mondo non trovato".to_string());
     }
+    let _alone = lock(&ONE);
     let shelf = shelf(game_dir, &folder);
     let copy = shelf.take(&world, why, &not_world, stop)?;
     shelf.tidy();
@@ -337,6 +351,7 @@ pub fn restore_world(game_dir: &Path, folder: &str, id: &str) -> Result<String, 
     let folder = utils::bare_file_name(folder)?;
     let world = game_dir.join("saves").join(&folder);
     let fresh = game_dir.join("saves").join(format!("{}.ripristino", folder));
+    let _alone = lock(&ONE);
     let _ = std::fs::remove_dir_all(&fresh);
     let build = || match id.strip_suffix(".zip") {
         Some(_) => unzip(&game_dir.join("backups").join(utils::bare_file_name(id)?), &folder, &fresh),
@@ -474,7 +489,9 @@ mod tests {
         (0..12).for_each(|i| add(i * 60_000 + 1, "auto")); // dodici oggi
         (1..40).for_each(|d| add(d * DAY + 5, "auto"));
         add(100 * DAY, "mano");
-        shelf.tidy();
+        shelf.tidy(); // appena messi: non si sa di chi sono
+        assert!(pieces(&shelf) > shelf.list().len());
+        shelf.tidy_settled(0);
         let left = shelf.list();
         assert!((12..=17).contains(&left.len()), "{}", left.len());
         assert!(left.iter().any(|c| c.why == "mano"));

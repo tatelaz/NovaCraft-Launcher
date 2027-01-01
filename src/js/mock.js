@@ -9,7 +9,7 @@ const handlers = {};
 const emit = (n, d) => (handlers[n] || []).forEach((f) => f(d));
 
 const store = {
-  settings: { username: 'CR7', recentNames: ['CR7', 'ricky', 'Steve'], sky: q.get('sky') || 'auto', motion: q.get('motion') !== '0', freeOnPlay: true, autoUpdate: true, autoReport: q.get('segnala') === '1', autoFix: true, sameOptions: true, autoCopies: true },
+  settings: { username: q.get('nuovo') ? 'Steve' : 'CR7', recentNames: q.get('nuovo') ? [] : ['CR7', 'ricky', 'Steve'], sky: q.get('sky') || 'auto', motion: q.get('motion') !== '0', freeOnPlay: true, autoUpdate: true, autoReport: q.get('segnala') === '1', autoFix: true, sameOptions: true, autoCopies: true },
   active: q.get('isola') || 'default',
   profiles: [
     { id: 'default', name: 'Casa', biome: q.get('b') || 'plains', seed: 7, version: '26.3', loader: 'fabric', ramMb: 0, dir: '', playSecs: 45200, lastPlayed: now - DAY },
@@ -21,6 +21,7 @@ const store = {
 // Pezzi di mondi veri, preparati con `NOVACRAFT_CAMPIONE=<cartella> cargo test --lib samples_for_the_page -- --ignored`
 const SAMPLE = `/@fs/${__SAMPLES__}`;
 const lands = {};
+let lost = [{ profile: { id: 'vecchia', name: 'Skyblock', biome: 'lagoon', seed: 4, version: '1.19.2', loader: 'vanilla' }, when: now - 12 * DAY, size: 1.3e9, worlds: 1 }, { profile: { id: 'boh', name: 'Isola ritrovata', biome: 'snow', seed: 8, version: '1.20.1', loader: 'forge' }, when: 0, size: 6.4e8, worlds: 0 }];
 let copies = [0, 1, 2, 5].map((d, i) => ({ id: String(i), time: now - d * DAY - 3e6, why: ['auto', 'mano', 'auto', 'prima'][i], size: 41e6 }));
 let game = q.get('aggiusta') ? { status: q.get('aggiusta') === '2' ? 'preparing' : 'mending', profileId: 'default', since: 0, fixes: ['ho messo Iris 1.6.4 al posto di Iris 1.6.11'] } : { status: 'idle', profileId: '', since: 0 };
 let progress = { phase: 'check', done: 0, total: 0, speed: 0 };
@@ -150,7 +151,8 @@ const run = {
   window_ready: () => {},
   take_exit: () => ((e) => ((exit = null), e))(exit),
   import_legacy: () => store,
-  save_settings: ({ settings }) => (store.settings = settings),
+  store_get: () => structuredClone(store),
+  save_settings: ({ patch }) => (q.get('rotto') ? Promise.reject('disco pieno') : (store.settings = { ...store.settings, ...patch })),
   create_profile: ({ draft }) => {
     const p = { ...draft, id: `i${Date.now()}`, playSecs: 0, lastPlayed: null };
     store.profiles.push(p);
@@ -163,9 +165,17 @@ const run = {
     const p = store.profiles.find((x) => x.id === id);
     store.profiles = store.profiles.filter((x) => x !== p);
     if (store.active === id) store.active = 'default';
+    lost.push({ profile: p, when: Date.now(), size: 84e6, worlds: 2 });
     return p;
   },
-  restore_profile: ({ profile }) => void store.profiles.push(profile),
+  restore_profile: ({ id }) => {
+    const l = lost.find((x) => x.profile.id === id);
+    lost = lost.filter((x) => x !== l);
+    store.profiles.push(l.profile);
+    return l.profile;
+  },
+  lost_islands: () => lost,
+  forget_island: ({ id }) => ((lost = lost.filter((x) => x.profile.id !== id)), 'token'),
   profile_summary: ({ id }) => {
     const p = store.profiles.find((x) => x.id === id);
     return { installed: installed.has(p.version), mods: p.loader === 'vanilla' ? 0 : 4, sleeping: null, autoRamMb: 4096, world: ['default', 'i1'].includes(id) ? { folder: 'Nuovo mondo', name: 'Nuovo mondo', icon: false, version: '26.3', lastPlayed: now - DAY } : null };
@@ -228,6 +238,15 @@ const run = {
   undo_remove: () => void (run.trash && mods.push(run.trash)),
   content_updates: async () => (await wait(600), [{ file: 'sodium-fabric-0.9.3.jar', version: '0.9.4' }]),
   content_update: async () => (await wait(900), { done: 1, held: [] }),
+  content_follow: async ({ id }) => {
+    setGame({ status: 'preparing', profileId: id, since: 0 });
+    for (let d = 0; d <= 12; d++) {
+      emit('progress', (progress = { phase: 'mods', done: d, total: 12, speed: 0 }));
+      await wait(140);
+    }
+    setGame({ status: 'idle', profileId: '', since: 0 });
+    return { changed: 10, kept: 1, off: ['Iris', 'Mod Menu'] };
+  },
   modpack_install: async ({ name, biome }) => {
     setGame({ status: 'preparing', profileId: 'modpack', since: 0 });
     for (let d = 0; d < 10; d++) {
@@ -242,6 +261,14 @@ const run = {
     { folder: 'b', name: 'Castello', mode: 1, hardcore: false, lastPlayed: now - 9 * DAY, version: '26.3', icon: false, size: 18e6, readable: true },
     { folder: 'c', name: 'Un cuore solo', mode: 0, hardcore: true, lastPlayed: now - 50 * DAY, version: '1.20.1', icon: false, size: 6e6 },
   ],
+  world_remove: () => ['a', 'b'],
+  world_zip: async () => (await wait(900), 'Nuovo mondo.zip'),
+  world_offers: async () => (await wait(400), q.get('mondi') === '0' ? [] : [
+    { from: 'minecraft', fromName: 'Minecraft ufficiale', folder: 'x', name: 'Il mio primo mondo', version: '1.21.4', lastPlayed: now - 3 * DAY },
+    { from: 'minecraft', fromName: 'Minecraft ufficiale', folder: 'y', name: 'Server di prova', version: '27.1', lastPlayed: now - 40 * DAY },
+    { from: 'i1', fromName: 'Survival con gli amici', folder: 'z', name: 'Base nel deserto', version: '1.21.4', lastPlayed: now - 5 * DAY },
+  ]),
+  world_bring: async () => void (await wait(900)),
   world_backup: async ({ before }) => (await wait(700), void (copies = [{ id: `n${Date.now()}`, time: Date.now(), why: before ? 'prima' : 'mano', size: 41e6 }, ...copies])),
   world_copies: () => copies,
   world_restore: async () => (await wait(500), 'token'),
@@ -267,8 +294,9 @@ const run = {
   skin_set: () => {},
   skin_remove: () => {},
   java_status: () => ({ managed: [8, 21, 25], system: [21] }),
-  storage: async () => (await wait(400), { game: 1.7e9, java: 4.2e8, islands: 9.1e7, servers: 3.6e8, unused: [{ id: 'a1.0.11', size: 9e6 }, { id: 'b1.0', size: 11e6 }, { id: 'rd-132211', size: 5e6 }] }),
+  storage: async () => (await wait(400), { game: 1.7e9, java: 4.2e8, islands: 9.1e7, servers: 3.6e8, trash: 2.1e9, unused: [{ id: 'a1.0.11', size: 9e6 }, { id: 'b1.0', size: 11e6 }, { id: 'rd-132211', size: 5e6 }] }),
   remove_versions: () => 25e6,
+  empty_trash: async () => (await wait(400), 2.1e9),
   update_check: () => (q.get('update') ? { version: '1.1.0', notes: '- Nuova isola vulcanica\n- Avvio più veloce\n- Corretti i server', auto: q.get('update') === 'auto' } : null),
   update_install: () => {},
   report_preview: ({ draft: d }) => ({ tipo: d.kind, messaggio: d.text, contatto: d.contact, versione: '1.0.0', ...(d.details ? { sistema: 'Windows 11 (26300), 16 GB', gioco: 'fabric 26.3', causa: d.cause, registro: d.log } : {}) }),

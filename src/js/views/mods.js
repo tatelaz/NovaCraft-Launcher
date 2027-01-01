@@ -3,7 +3,7 @@
 import { image, invoke, openWeb } from '../api.js';
 import { isModded, loaderList, loaderName, works } from '../loaders.js';
 import { hasPlugins, isLive } from '../server.js';
-import { active, emit, on, reloadStore, state, updateProfile } from '../state.js';
+import { active, emit, on, profileOf, reloadStore, state, updateProfile } from '../state.js';
 import { button, bytes, count, explain, failed, fill, h, ico, plural, segmented, toast, toggle } from '../ui/dom.js';
 import { BIOME_IDS, hashString } from '../world/islands.js';
 import { head } from './head.js';
@@ -123,25 +123,29 @@ export function mods(page, target, { server = null, draft = null } = {}) {
       slot);
   }
 
-  /** La prima mod che arriva su un'isola ne decide il tipo. */
-  async function ensureLoader(loader) {
-    const p = here();
-    if (server || !loader || isModded(p)) return '';
-    await updateProfile(p.id, { loader });
+  /**
+   * La prima mod che arriva su un'isola ne decide il tipo. L'isola è quella di quando si è
+   * premuto Aggiungi: mentre si scaricava se ne può essere scelta un'altra.
+   */
+  async function ensureLoader(id, loader) {
+    const p = profileOf(id);
+    if (!p || !loader || isModded(p)) return '';
+    await updateProfile(id, { loader });
     return `Ho acceso le mod su quest’isola, con ${loaderName(loader)}.`;
   }
 
   async function install(hit, slot, draw) {
     const type = kind;
+    const { id } = here();
     fill(slot, h('span.wait', 'Installo…'));
     try {
-      const r = await invoke('content_install', { id: here().id, kind: type, project: hit.project_id });
-      installed.add(hit.project_id);
+      const r = await invoke('content_install', { id, kind: type, project: hit.project_id });
+      if (here().id === id) installed.add(hit.project_id);
       draw(true);
       const extra = r.installed.length - (r.already_installed ? 0 : 1);
       const bits = [`${hit.title} è ${type === 'plugin' ? 'pronto' : 'pronta'}${['mod', 'plugin'].includes(type) ? '' : ' da usare'}.`];
       if (extra > 0) bits.push(`Ho aggiunto anche ${plural(extra, 'file che le serve', 'file che le servono')}.`);
-      bits.push(await ensureLoader(r.loader));
+      bits.push(await ensureLoader(id, r.loader));
       if (r.unpinned) {
         await reloadStore();
         bits.push(`Da ora l’isola usa l’ultima versione di ${loaderName(r.loader)}, che può servire alle mod nuove.`);
@@ -172,18 +176,20 @@ export function mods(page, target, { server = null, draft = null } = {}) {
     return h('div.kits', KITS.map((kit) => {
       const btn = button('Aggiungi tutto', { icon: 'plus' });
       btn.addEventListener('click', async () => {
+        const { id, name } = active(); // anche se intanto si guarda un'altra isola
+        const isle = () => profileOf(id) || active();
         btn.disabled = true;
         let ok = 0;
         const missing = [];
         const notes = new Set();
         for (const [i, [type, ...choices]] of kit.items.entries()) {
           btn.lastChild.textContent = `${i + 1} di ${kit.items.length}…`;
-          if (FABRIC_ONLY.includes(choices[0]) && ['forge', 'neoforge'].includes(active().loader)) continue;
+          if (FABRIC_ONLY.includes(choices[0]) && ['forge', 'neoforge'].includes(isle().loader)) continue;
           let done = false;
           for (const project of choices) {
             try {
-              const r = await invoke('content_install', { id: active().id, kind: type, project });
-              await ensureLoader(r.loader);
+              const r = await invoke('content_install', { id, kind: type, project });
+              await ensureLoader(id, r.loader);
               if (r.unpinned) await reloadStore();
               if (type === 'shader') r.warnings.forEach((w) => notes.add(w));
               done = true;
@@ -197,8 +203,8 @@ export function mods(page, target, { server = null, draft = null } = {}) {
         }
         btn.disabled = false;
         btn.lastChild.textContent = ok ? 'Fatto' : 'Aggiungi tutto';
-        if (!ok) return void toast(`Nessuna di queste mod esiste per la ${active().version}${isModded(active()) ? ` con ${loaderName(active().loader)}` : ''}, oppure manca internet.`, { error: true });
-        toast(`${kit.name}: ${plural(ok, 'aggiunta', 'aggiunte')} a ${active().name}.${missing.length ? ` ${missing.length === 1 ? 'Una non esiste' : `${missing.length} non esistono`} per la ${active().version} con ${loaderName(active().loader)}.` : ''} ${[...notes].join(' ')}`.trim());
+        if (!ok) return void toast(`Nessuna di queste mod esiste per la ${isle().version}${isModded(isle()) ? ` con ${loaderName(isle().loader)}` : ''}, oppure manca internet.`, { error: true });
+        toast(`${kit.name}: ${plural(ok, 'aggiunta', 'aggiunte')} a ${name}.${missing.length ? ` ${missing.length === 1 ? 'Una non esiste' : `${missing.length} non esistono`} per la ${isle().version} con ${loaderName(isle().loader)}.` : ''} ${[...notes].join(' ')}`.trim());
       });
       return h('article.kit', ico(kit.icon, 4), h('div', h('h2', kit.name), h('p', kit.text)), btn);
     }));
@@ -218,7 +224,9 @@ export function mods(page, target, { server = null, draft = null } = {}) {
 
     const what = { mod: ['mod', 'mod'], plugin: ['plugin', 'plugin'], shader: ['shader', 'shader'], resourcepack: ['pacchetto', 'pacchetti'] }[kind];
     const on_ = items.filter((i) => i.enabled).length;
-    label.textContent = items.length ? `${plural(items.length, ...what)}${on_ < items.length ? `, ${on_} ${on_ === 1 ? 'accesa' : 'accese'}` : ''}` : '';
+    const male = kind !== 'mod'; // il plugin, lo shader, il pacchetto
+    const end = (n) => (male ? (n === 1 ? 'o' : 'i') : n === 1 ? 'a' : 'e');
+    label.textContent = items.length ? `${plural(items.length, ...what)}${on_ < items.length ? `, ${on_} acces${end(on_)}` : ''}` : '';
     if (!items.length) {
       return void fill(body, h('div.blank', h('h2', 'Qui è ancora tutto vuoto'), h('p', 'Cerca qualcosa di bello, oppure trascina qui un file che hai già scaricato.'), button('Scopri', { icon: 'search', kind: 'go', onclick: () => { tab = 'find'; refresh(); } })));
     }
@@ -234,7 +242,7 @@ export function mods(page, target, { server = null, draft = null } = {}) {
             m.enabled = state_;
             el.classList.toggle('off', !state_);
           } catch (e) {
-            failed('Non riesco a cambiarla')(e);
+            failed(`Non riesco a cambiarl${end(1)}`)(e);
             have();
           }
         }, `${m.name} attiva`),
@@ -250,9 +258,9 @@ export function mods(page, target, { server = null, draft = null } = {}) {
       try {
         const token = await invoke('content_remove', { id: p.id, kind, file: m.file });
         have();
-        toast(`${m.name} eliminata.`, { action: { label: 'Annulla', run: () => invoke('undo_remove', { token }).then(have).catch(failed('Non riesco a ripristinarla')) } });
+        toast(`${m.name} eliminat${end(1)}.`, { action: { label: 'Annulla', run: () => invoke('undo_remove', { token }).then(have).catch(failed('Non riesco a ripristinarla')) } });
       } catch (e) {
-        failed(`${m.name} non eliminata`)(e);
+        failed(`${m.name} non eliminat${end(1)}`)(e);
       }
     }
 
@@ -265,14 +273,14 @@ export function mods(page, target, { server = null, draft = null } = {}) {
         const { done, held } = await invoke('content_update', { id: p.id, files });
         if (p.loaderVersion) await reloadStore();
         const kept = held.length && `${held.length === 1 ? 'Una è rimasta' : `${held.length} sono rimaste`} com’era${held.length === 1 ? '' : 'no'}, altrimenti il gioco non partirebbe: ${held.join('; ')}.`;
-        toast([done > 0 && `${plural(done, 'mod aggiornata', 'mod aggiornate')}.`, kept].filter(Boolean).join(' '), kept ? { time: 12000 } : undefined);
+        toast([done > 0 && `${plural(done, ...what)} aggiornat${end(done)}.`, kept].filter(Boolean).join(' '), kept ? { time: 12000 } : undefined);
       } catch (e) {
         failed('Aggiornamento non riuscito')(e);
       }
       if (mine === seq) have();
     };
     for (const u of updates) rows.get(u.file)?.slot.replaceChildren(button(`Aggiorna alla ${u.version}`, { kind: 'small', onclick: () => run([u.file]) }));
-    updateAll.append(h('span', `Aggiorna ${updates.length === 1 ? 'una mod' : `${updates.length} mod`}`));
+    updateAll.append(h('span', `Aggiorna ${updates.length === 1 ? (male ? 'un plugin' : 'una mod') : `${updates.length} ${what[1]}`}`));
     updateAll.hidden = false;
     updateAll.onclick = () => run(updates.map((u) => u.file));
   }

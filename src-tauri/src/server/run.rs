@@ -255,6 +255,7 @@ pub async fn start(app: tauri::AppHandle, id: String, how: How) -> Result<(), St
         *live = Live { status: "preparing", id: id.clone(), pregen: -1, ..Live::default() };
     }
     *lock(&servers.cure) = Cure::default();
+    servers.stopping.store(false, Ordering::Relaxed);
     servers.change(&app, |_| {});
     // Se può passare di mano: la mia copia è l'ultima? E non lo sta già tenendo un altro?
     if let Err(e) = relay::take_turn(&app, &id, how).await {
@@ -612,10 +613,11 @@ fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<
     // Lo tengo ancora un attimo in "si sta spegnendo": arriva l'ultima copia a chi serve.
     relay::after_stop(&app, &server.id);
 
-    let wanted = servers.stopping.load(Ordering::Relaxed);
-    if !wanted && code != Some(0) && servers.live().status == "starting" && mend(&app, &server) {
+    let asked = || servers.stopping.load(Ordering::Relaxed);
+    if !asked() && code != Some(0) && servers.live().status == "starting" && mend(&app, &server) {
         return; // è già ripartito, e ha chi lo guarda
     }
+    let wanted = asked(); // anche mentre lo si aggiustava
     let fixes = {
         let mut cure = std::mem::take(&mut *lock(&servers.cure));
         if !wanted && code != Some(0) {
@@ -678,7 +680,7 @@ fn mend(app: &tauri::AppHandle, server: &Server) -> bool {
     });
     let removed = cure.removed;
     *lock(&servers.cure) = cure;
-    let Some(next) = next else { return false };
+    let Some(next) = next.filter(|_| !servers.stopping.load(Ordering::Relaxed)) else { return false };
     if removed && dir.join(setup::WORLD).is_dir() {
         // Senza una mod il mondo perderebbe i suoi blocchi: se non si può copiare, non si rischia.
         if let Err(e) = setup::backup(server, &now_ms().to_string()) {
@@ -745,6 +747,7 @@ pub fn stop(app: &tauri::AppHandle) -> Result<(), String> {
     match servers.live().status {
         "off" | "stopping" => return Ok(()),
         "preparing" => {
+            servers.stopping.store(true, Ordering::Relaxed);
             servers.cancel();
             return Ok(());
         }
@@ -755,6 +758,10 @@ pub fn stop(app: &tauri::AppHandle) -> Result<(), String> {
         l.status = "stopping";
         l.knocks.clear();
     });
+    if lock(&servers.child).is_none() {
+        servers.cancel(); // era caduto e lo stavo aggiustando: basta smettere
+        return Ok(());
+    }
     servers.command("stop")
 }
 

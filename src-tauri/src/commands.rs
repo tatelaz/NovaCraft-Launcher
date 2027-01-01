@@ -19,15 +19,16 @@ struct Place {
     dir: PathBuf,
     loader: Loader,
     version: String,
+    server: bool,
 }
 
 fn place(app: &tauri::AppHandle, id: &str) -> Res<Place> {
     if let Ok(s) = app.state::<Servers>().server(id) {
         let loader = s.software().addons().map_or(Loader::Vanilla, |(_, l)| l);
-        return Ok(Place { dir: s.path(), loader, version: s.version });
+        return Ok(Place { dir: s.path(), loader, version: s.version, server: true });
     }
     let p = app.state::<Session>().profile(id)?;
-    Ok(Place { dir: p.game_dir(), loader: p.loader(), version: p.version })
+    Ok(Place { dir: p.game_dir(), loader: p.loader(), version: p.version, server: false })
 }
 
 /// Esegue un lavoro sul disco senza bloccare l'interfaccia.
@@ -72,6 +73,13 @@ pub fn boot(app: tauri::AppHandle, session: State<'_, Session>) -> Boot {
     }
 }
 
+/// Impostazioni e isole come sono adesso. A differenza di `boot` non porta via niente:
+/// com'è finita la partita e le novità si raccontano una volta sola.
+#[tauri::command]
+pub fn store_get(session: State<'_, Session>) -> Store {
+    session.store().clone()
+}
+
 /// La pagina è pronta: ora la finestra può comparire (prima sarebbe bianca).
 #[tauri::command]
 pub fn window_ready(window: tauri::WebviewWindow) {
@@ -96,12 +104,8 @@ pub fn import_legacy(session: State<'_, Session>, settings: Value, instances: Va
 // ---------- Impostazioni e isole ----------
 
 #[tauri::command]
-pub fn save_settings(session: State<'_, Session>, mut settings: Settings) -> Res<Settings> {
-    settings.sanitize();
-    let mut store = session.store();
-    store.settings = settings.clone();
-    store.save()?;
-    Ok(settings)
+pub fn save_settings(session: State<'_, Session>, patch: Value) -> Res<Settings> {
+    session.store().change_settings(&patch)
 }
 
 #[tauri::command]
@@ -139,23 +143,47 @@ pub fn remove_profile(session: State<'_, Session>, id: String) -> Res<Profile> {
         return Err("Quest'isola è in uso: chiudi prima il gioco".to_string());
     }
     let mut store = session.store();
-    let profile = store.profile(&id)?.clone();
-    store.profiles.retain(|p| p.id != id);
-    store.normalize();
+    let profile = store.remove(&id)?;
     store.save()?;
     Ok(profile)
 }
 
+/// Rimette un'isola tolta. Quelle tolte dalle versioni prima della 1.2 il launcher non se
+/// le ricorda: si ricostruiscono da quello che c'è nella loro cartella.
 #[tauri::command]
-pub fn restore_profile(session: State<'_, Session>, profile: Profile) -> Res<()> {
+pub async fn restore_profile(session: State<'_, Session>, id: String) -> Res<Profile> {
+    let known = session.store().removed.iter().any(|r| r.profile.id == id);
+    let folder = id.clone();
+    let orphan = if known { None } else { blocking(move || files::orphan(&folder)).await? };
     let mut store = session.store();
-    if store.profile(&profile.id).is_err() {
-        store.active = profile.id.clone();
-        store.profiles.push(profile);
-        store.normalize();
-        store.save()?;
+    if store.profile(&id).is_err() {
+        if let Some(p) = store.bring_back(&id) {
+            // Era l'isola per entrare in un server che non c'è più: adesso è come le altre.
+            if p.hidden {
+                (p.hidden, p.invite) = (false, String::new());
+            }
+        } else {
+            store.profiles.push(orphan.ok_or("La cartella di quest'isola non c'è più")?);
+        }
     }
-    Ok(())
+    store.active = id.clone();
+    store.normalize();
+    store.save()?;
+    store.profile(&id).cloned()
+}
+
+/// Le isole tolte che occupano ancora spazio.
+#[tauri::command]
+pub async fn lost_islands(session: State<'_, Session>) -> Res<Vec<files::Lost>> {
+    let store = session.store().clone();
+    blocking(move || files::lost_islands(&store)).await
+}
+
+/// Manda nel cestino la cartella di un'isola tolta; restituisce il codice per annullare.
+#[tauri::command]
+pub async fn forget_island(session: State<'_, Session>, id: String) -> Res<String> {
+    let store = session.store().clone();
+    blocking(move || files::forget_island(&store, &id)).await?
 }
 
 /// Quello che la schermata principale racconta dell'isola.
@@ -318,6 +346,18 @@ pub async fn content_update(
     Ok(result)
 }
 
+/// L'isola ha cambiato Minecraft o tipo di mod: le sue mod la seguono.
+#[tauri::command]
+pub async fn content_follow(app: tauri::AppHandle, id: String) -> Res<modrinth::Moved> {
+    let at = place(&app, &id)?;
+    let moved = session::with_progress(&app, &id, |tracker| async move {
+        modrinth::follow_version(&at.dir, at.loader, &at.version, &tracker).await
+    })
+    .await?;
+    session::finish_job(&app);
+    Ok(moved)
+}
+
 /// Installa un modpack in un'isola tutta sua. `project` è un modpack di
 /// Modrinth; in alternativa `path` è un file .mrpack sul computer.
 #[tauri::command]
@@ -330,6 +370,7 @@ pub async fn modpack_install(
     path: Option<String>,
 ) -> Res<Profile> {
     let seed = crate::store::hash(&name);
+    let before = session.store().active.clone();
     let mut created: Option<Profile> = None;
     let made = &mut created;
     let handle = app.clone();
@@ -349,6 +390,7 @@ pub async fn modpack_install(
                 version: pack.game_version.clone(),
                 loader: pack.loader.id().into(),
                 loader_version: pack.loader_version.clone(),
+                unfinished: true,
                 ..Profile::default()
             })?;
             store.save()?;
@@ -356,14 +398,25 @@ pub async fn modpack_install(
         };
         *made = Some(profile.clone());
         pack.install(&profile.game_dir(), &tracker).await?;
+        let ready = {
+            let mut store = session.store();
+            let p = store.profile_mut(&profile.id)?;
+            p.unfinished = false;
+            let ready = p.clone();
+            store.save()?;
+            ready
+        };
         session::finish_job(&handle);
-        Ok(profile)
+        Ok(ready)
     })
     .await;
     // Annullato o fallito a metà: l'isola incompleta non deve restare.
     if let (Err(_), Some(profile)) = (&result, created) {
         let mut store = session.store();
         store.profiles.retain(|p| p.id != profile.id);
+        if store.active == profile.id {
+            store.active = before; // si torna a guardare quella di prima
+        }
         store.normalize();
         let _ = store.save();
         drop(store);
@@ -378,6 +431,54 @@ pub async fn modpack_install(
 pub async fn world_list(session: State<'_, Session>, id: String) -> Res<Vec<worlds::World>> {
     let dir = game_dir(&session, &id)?;
     blocking(move || worlds::list(&dir, true)).await
+}
+
+/// Mette un mondo nel cestino, con le sue copie: se ne nascesse un altro con lo stesso nome
+/// se le ritroverebbe. Restituisce i codici per annullare.
+#[tauri::command]
+pub async fn world_remove(session: State<'_, Session>, id: String, folder: String) -> Res<Vec<String>> {
+    if session.is_busy(&id) {
+        return Err("Chiudi prima il gioco: il mondo potrebbe essere aperto".to_string());
+    }
+    let dir = game_dir(&session, &id)?;
+    blocking(move || {
+        let world = worlds::closed(&dir, &folder)?;
+        let mut tokens = vec![files::trash(&world)?];
+        let copies = copies::shelf(&dir, &folder).0;
+        if copies.is_dir() {
+            tokens.extend(files::trash(&copies));
+        }
+        Ok(tokens)
+    })
+    .await?
+}
+
+/// Un mondo in un solo file, da mandare a un amico: finisce nella cartella Download.
+#[tauri::command]
+pub async fn world_zip(session: State<'_, Session>, id: String, folder: String) -> Res<String> {
+    let dir = game_dir(&session, &id)?;
+    blocking(move || {
+        let downloads = dirs::download_dir().or_else(dirs::home_dir).ok_or("Non trovo la cartella Download")?;
+        let file = worlds::zip(&worlds::closed(&dir, &folder)?, &downloads)?;
+        utils::reveal(&file)?;
+        Ok(file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+    })
+    .await?
+}
+
+/// I mondi che si possono portare su un'isola: quelli delle altre, e quelli del Minecraft ufficiale.
+#[tauri::command]
+pub async fn world_offers(session: State<'_, Session>, id: String) -> Res<Vec<worlds::Offer>> {
+    let islands: Vec<_> = session.store().profiles.iter().filter(|p| p.id != id).map(|p| (p.id.clone(), p.name.clone(), p.game_dir())).collect();
+    blocking(move || worlds::offers(islands)).await
+}
+
+/// Copia un mondo su un'isola. L'originale non si tocca.
+#[tauri::command]
+pub async fn world_bring(session: State<'_, Session>, id: String, from: String, folder: String) -> Res<()> {
+    let source = if from == worlds::OFFICIAL { worlds::official_dir() } else { game_dir(&session, &from)? };
+    let dir = game_dir(&session, &id)?;
+    blocking(move || worlds::bring(&worlds::closed(&source, &folder)?, &dir)).await?
 }
 
 /// Una copia chiesta da chi gioca, o fatta `before` qualcosa che non si può annullare.
@@ -478,10 +579,9 @@ pub fn undo_remove(token: String) -> Res<()> {
 }
 
 #[tauri::command]
-pub async fn import_files(session: State<'_, Session>, id: String, paths: Vec<String>) -> Res<Vec<files::Imported>> {
-    let profile = session.profile(&id)?;
-    let done =
-        blocking(move || files::import(&profile.game_dir(), profile.loader(), &profile.version, &paths)).await?;
+pub async fn import_files(app: tauri::AppHandle, session: State<'_, Session>, id: String, paths: Vec<String>) -> Res<Vec<files::Imported>> {
+    let at = place(&app, &id)?;
+    let done = blocking(move || files::import(&files::Target { dir: &at.dir, loader: at.loader, version: &at.version, server: at.server }, &paths)).await?;
     if done.iter().any(|f| f.kind == "mod" && f.error.is_none()) {
         unpin_loader(&session, &id);
     }
@@ -527,6 +627,16 @@ pub async fn java_status() -> Res<java::JavaStatus> {
 pub async fn storage(session: State<'_, Session>) -> Res<files::Storage> {
     let profiles = session.store().profiles.clone();
     blocking(move || files::storage(&profiles)).await
+}
+
+/// Svuota il cestino del launcher. Con un gioco o un server aperto no: il dottore potrebbe
+/// averci messo una mod che deve poter rimettere.
+#[tauri::command]
+pub async fn empty_trash(app: tauri::AppHandle) -> Res<u64> {
+    if app.state::<Session>().game().status != "idle" || !app.state::<Servers>().is_off() {
+        return Err("Prima chiudi il gioco e spegni il server".to_string());
+    }
+    blocking(files::empty_trash).await
 }
 
 #[tauri::command]

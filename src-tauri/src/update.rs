@@ -11,6 +11,7 @@ use tauri::Manager;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::minecraft::session::Session;
+use crate::server::run::Servers;
 
 /// Un aggiornamento già scaricato e verificato, pronto da installare.
 struct Ready {
@@ -35,6 +36,15 @@ pub struct UpdateInfo {
     /// Si può installare subito da solo: l'utente lo vuole, e non ci abbiamo già
     /// provato senza riuscirci (altrimenti si finirebbe in un giro infinito).
     pub auto: bool,
+}
+
+/// Aggiornarsi vuol dire chiudersi: perché adesso non si può, se c'è un motivo.
+/// Il server muore insieme al launcher, senza salvare e con gli amici dentro.
+fn busy(app: &tauri::AppHandle) -> Option<&'static str> {
+    if app.state::<Session>().game().status != "idle" {
+        return Some("Prima chiudi il gioco");
+    }
+    (!app.state::<Servers>().is_off()).then_some("Prima spegni il server: aggiornandomi lo chiuderei di colpo")
 }
 
 /// Cerca una versione nuova e, se c'è, la scarica (sono pochi MB).
@@ -62,7 +72,7 @@ pub async fn check(app: &tauri::AppHandle) -> Result<Option<UpdateInfo>, String>
         store.settings.auto_update && store.update_tried != update.version
     };
     Ok(Some(UpdateInfo {
-        auto: auto && session.game().status == "idle",
+        auto: auto && busy(app).is_none(),
         notes: update.body.clone().unwrap_or_default(),
         version: update.version,
     }))
@@ -71,10 +81,10 @@ pub async fn check(app: &tauri::AppHandle) -> Result<Option<UpdateInfo>, String>
 /// Installa l'aggiornamento pronto. Su Windows il programma si chiude qui: al
 /// suo posto riparte quello nuovo (se `restart`).
 pub fn install(app: &tauri::AppHandle, restart: bool) -> Result<(), String> {
-    let session = app.state::<Session>();
-    if session.game().status != "idle" {
-        return Err("Prima chiudi il gioco".to_string());
+    if let Some(why) = busy(app) {
+        return Err(why.to_string());
     }
+    let session = app.state::<Session>();
     let ready = app
         .state::<Updates>()
         .slot()

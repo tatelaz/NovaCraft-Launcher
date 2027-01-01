@@ -158,8 +158,15 @@ impl Session {
         lock(&self.progress).clone()
     }
 
+    /// C'è una partita da seguire fino in fondo, anche senza finestra: il gioco aperto, o
+    /// caduto e in mano al dottore (chiudendosi adesso lascerebbe delle mod spente).
     pub fn is_running(&self) -> bool {
-        lock(&self.game).status == "running"
+        let status = lock(&self.game).status;
+        match status {
+            "running" | "mending" => true,
+            "preparing" => !lock(&self.cure).said.is_empty(),
+            _ => false,
+        }
     }
 
     pub fn is_busy(&self, profile_id: &str) -> bool {
@@ -294,6 +301,40 @@ async fn launch(app: tauri::AppHandle, trip: Trip, thorough: bool) -> Result<(),
         return Err(e);
     }
     Ok(())
+}
+
+/// Le isole che un modpack stava ancora riempiendo quando il launcher si è chiuso: a metà
+/// sembrerebbero pronte, e non partirebbero. Si chiama una volta, all'avvio.
+pub fn forget_unfinished(app: &tauri::AppHandle) {
+    let gone = {
+        let session = app.state::<Session>();
+        let mut store = session.store();
+        let gone = store.drop_unfinished();
+        if !gone.is_empty() {
+            let _ = store.save();
+        }
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let servers = app.state::<crate::server::run::Servers>();
+    let mut store = servers.store();
+    let (half, good): (Vec<_>, Vec<_>) = std::mem::take(&mut store.servers).into_iter().partition(|s| gone.iter().any(|p| p.id == s.island));
+    store.servers = good;
+    if !half.is_empty() {
+        let _ = store.save();
+    }
+    let base = utils::get_novacraft_dir();
+    let folders: Vec<PathBuf> = gone.iter().map(Profile::game_dir).chain(half.iter().map(|s| s.path())).filter(|f| is_one_of_ours(&base, f)).collect();
+    thread::spawn(move || folders.iter().for_each(|f| drop(std::fs::remove_dir_all(f))));
+}
+
+/// La cartella di una sola isola o di un solo server. Con un elenco rovinato il percorso
+/// potrebbe essere quello di tutto NovaCraft, e quello non si cancella mai.
+fn is_one_of_ours(base: &Path, folder: &Path) -> bool {
+    let plain = folder.components().all(|c| !matches!(c, std::path::Component::ParentDir));
+    plain && ["instances", "servers"].iter().any(|home| folder.parent() == Some(base.join(home).as_path()))
 }
 
 /// Ricontrolla a fondo tutti i file di un'isola e riscarica quelli rovinati.
@@ -889,6 +930,16 @@ fn files_since(dir: &Path, since: SystemTime) -> impl Iterator<Item = (SystemTim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_single_islands_are_thrown_away() {
+        let base = Path::new("NovaCraft");
+        assert!(is_one_of_ours(base, &base.join("instances/isola_1")) && is_one_of_ours(base, &base.join("servers/server_1")));
+        for bad in ["", "instances", "servers", "instances/..", "instances/../saves", "instances/a/mods", "saves"] {
+            assert!(!is_one_of_ours(base, &base.join(bad)), "{}", bad);
+        }
+        assert!(!is_one_of_ours(base, Path::new("C:/Giochi/vecchia")));
+    }
 
     #[test]
     fn goes_straight_in() {

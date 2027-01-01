@@ -39,9 +39,9 @@ export function home(page) {
     title.textContent = p.name;
     title.classList.toggle('long', p.name.length > 14);
     const bits = [`Minecraft ${p.version || '…'}`];
-    if (isModded(p)) bits.push(summary?.mods ? `${loaderName(p.loader)} con ${plural(summary.mods, 'mod', 'mod')}` : `con ${loaderName(p.loader)}`);
+    if (isModded(p)) bits.push(loaderName(p.loader), summary?.mods && plural(summary.mods, 'mod', 'mod'));
     if (p.invite) bits.push('sul server di un amico');
-    fill(meta, h('span', bits.join(' ')), button('Modifica', { icon: 'pencil', kind: 'quiet', onclick: () => openIsland(p) }), button('Costruisci', { icon: 'hammer', kind: 'quiet', title: 'Costruisci sulla tua isola', onclick: () => openBuild(p).catch(failed('Non riesco ad aprire l’isola')) }));
+    fill(meta, h('span', bits.filter(Boolean).join(', ')), button('Modifica', { icon: 'pencil', kind: 'quiet', onclick: () => openIsland(p) }), button('Costruisci', { icon: 'hammer', kind: 'quiet', title: 'Costruisci sulla tua isola', onclick: () => openBuild(p).catch(failed('Non riesco ad aprire l’isola')) }));
     const time = duration(p.playSecs);
     played.textContent = p.lastPlayed ? `${time[0].toUpperCase()}${time.slice(1)} di gioco, l’ultima volta ${ago(p.lastPlayed)}` : 'Non ci hai ancora giocato';
     drawActions();
@@ -98,10 +98,17 @@ export function home(page) {
         h('button.play', { type: 'button', onclick: () => openInvite(p.invite, true) }, ico('play', 3), h('span', 'Entra')),
         button('Gioca da solo', { icon: 'play', onclick: () => play() }));
     }
+    if (!p.version) {
+      // La primissima volta, senza internet: dire perché non si può partire.
+      return fill(actions,
+        h('button.play', { type: 'button', disabled: true }, ico('play', 3), h('span', 'Gioca')),
+        button('Riprova', { icon: 'refresh', onclick: () => emit('retry-versions') }),
+        h('p.what', navigator.onLine ? 'Chiedo a Mojang qual è l’ultima versione di Minecraft…' : 'La prima volta serve internet, per scaricare Minecraft. Appena torna parto da solo.'));
+    }
     const label = !summary || summary.installed ? 'Gioca' : 'Installa e gioca';
     const world = summary?.installed && summary.world;
     fill(actions,
-      h('button.play', { type: 'button', onclick: () => play(), disabled: !p.version }, ico('play', 3), h('span', label)),
+      h('button.play', { type: 'button', onclick: () => play() }, ico('play', 3), h('span', label)),
       world && h('button.resume', { type: 'button', onclick: () => enterWorld(world), title: `Apri Minecraft direttamente in “${world.name}”` },
         world.icon ? h('img', { src: image('world', p.id, world.folder), alt: '' }) : thumbInto(h('img', { alt: '' }), p.biome, p.seed, p),
         h('span', h('small', 'Continua'), h('b', world.name))));

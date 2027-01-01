@@ -436,9 +436,8 @@ fn island_for(app: &tauri::AppHandle, card: &Card, code: &str, hidden: bool) -> 
     p.invite = card.link.clone().filter(|_| !hidden).unwrap_or_else(|| code.to_string());
     p.hidden = hidden;
     let copy = p.clone();
-    if hidden {
-        store.active = active; // non cambia l'isola che si stava guardando
-    }
+    // La propria resta dietro le quinte; quella di un amico si va a vederla, anche se c'era già.
+    store.active = if hidden { active } else { id };
     store.normalize();
     store.save()?;
     Ok(copy)

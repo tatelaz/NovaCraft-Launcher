@@ -1,16 +1,19 @@
 // Impostazioni e console di gioco.
 
 import { invoke } from '../api.js';
-import { emit, saveSettings, state } from '../state.js';
+import { emit, reloadStore, saveSettings, state } from '../state.js';
 import { checkUpdate } from '../update.js';
 import { openFeedback } from './feedback.js';
-import { button, bytes, confirm, failed, fill, h, plural, segmented, toast, toggle } from '../ui/dom.js';
+import { ago, button, bytes, confirm, dialog, failed, fill, h, plural, segmented, toast, toggle } from '../ui/dom.js';
 
 const row = (title, text, control) => h('div.set', h('div', h('b', title), text && h('p', text)), control);
 
 export function settings(page) {
   const s = state.settings;
-  const change = (patch) => saveSettings(patch).catch(failed('Impostazione non salvata'));
+  const change = (patch) => saveSettings(patch).catch((e) => {
+    failed('Impostazione non salvata')(e);
+    emit('go', 'settings'); // gli interruttori tornano a dire il vero
+  });
 
   const space = h('div.space-box', h('p.wait', 'Misuro lo spazio…'));
   const java = h('span.value', '…');
@@ -42,18 +45,26 @@ export function settings(page) {
 
   async function measure() {
     try {
-      const r = await invoke('storage');
+      const [r, lost] = await Promise.all([invoke('storage'), invoke('lost_islands')]);
+      const heavy = lost.reduce((t, l) => t + l.size, 0);
       const parts = [['Minecraft', r.game, 'a'], ['Java', r.java, 'b'], ['Mondi, mod e foto', r.islands, 'c'], ...(r.servers ? [['Server', r.servers, 'd']] : [])];
       const total = parts.reduce((t, p) => t + p[1], 0) || 1;
       const waste = r.unused.reduce((t, v) => t + v.size, 0);
       fill(space,
         h('div.meter', parts.map(([, n, c]) => h(`span.${c}`, { style: { 'flex-grow': n / total } }))),
         h('ul.legend', parts.map(([name, n, c]) => h('li', h(`i.${c}`), name, h('b', bytes(n))))),
-        r.unused.length > 0 && row(`${plural(r.unused.length, 'versione che non usi', 'versioni che non usi')}`, 'Nessuna isola le usa. Se un giorno ti servono, si riscaricano.', button(`Libera ${bytes(waste)}`, { icon: 'trash', onclick: () => clean(r.unused, waste) })));
+        r.unused.length > 0 && row(`${plural(r.unused.length, 'versione che non usi', 'versioni che non usi')}`, 'Nessuna isola le usa. Se un giorno ti servono, si riscaricano.', button(`Libera ${bytes(waste)}`, { icon: 'trash', onclick: () => clean(r.unused, waste) })),
+        lost.length > 0 && row(plural(lost.length, 'isola tolta', 'isole tolte'), `Non sono più nell’elenco, ma i loro file ci sono ancora: ${bytes(heavy)}. Puoi rimetterle o liberare lo spazio.`, button('Guarda', { icon: 'folder', onclick: () => openLost(lost, measure) })),
+        r.trash > 1e6 && row('Cestino', `${bytes(r.trash)} di cose eliminate. Si svuota da solo dopo 30 giorni.`, button('Svuota', { icon: 'trash', onclick: () => empty(r.trash) })));
     } catch (e) {
       fill(space, h('p.empty', 'Non riesco a misurare lo spazio.'));
       console.error(e);
     }
+  }
+  async function empty(size) {
+    if (!(await confirm('Svuotare il cestino?', `Cancello per sempre ${bytes(size)} di mod, mondi e foto eliminati. Dopo non si possono più recuperare.`, 'Svuota cestino', { danger: true }))) return;
+    await invoke('empty_trash').then((freed) => toast(`Liberati ${bytes(freed)}.`), failed('Cestino non svuotato'));
+    measure();
   }
   async function clean(unused, waste) {
     const ok = await confirm(`Liberare ${bytes(waste)}?`, `Elimino i file di gioco di: ${unused.map((v) => v.id).join(', ')}. Mondi, mod e foto non si toccano.`, 'Elimina versioni', { danger: true });
@@ -67,6 +78,47 @@ export function settings(page) {
     }
   }
   measure();
+}
+
+/** Le isole tolte dall'elenco: rimetterle, o liberare lo spazio. */
+function openLost(lost, changed) {
+  const list = h('div.copies');
+  const draw = () => fill(list, lost.length ? lost.map((l) => {
+    const p = l.profile;
+    const facts = [p.version && `Minecraft ${p.version}`, l.worlds > 0 && plural(l.worlds, 'mondo', 'mondi'), bytes(l.size), l.when > 0 && `tolta ${ago(l.when)}`];
+    return h('div.copy', h('div', h('b', p.name), h('small', facts.filter(Boolean).join(', '))),
+      h('div.row',
+        button('Rimetti', { icon: 'undo', kind: 'small', onclick: () => back(l) }),
+        button('', { icon: 'trash', kind: 'bare', title: `Elimina i file di ${p.name}`, onclick: () => drop(l) })));
+  }) : h('p.empty', 'Non ce ne sono più.'));
+  const gone = (l) => {
+    lost = lost.filter((x) => x !== l);
+    draw();
+    changed();
+  };
+  async function back(l) {
+    try {
+      const p = await invoke('restore_profile', { id: l.profile.id });
+      await reloadStore();
+      gone(l);
+      toast(`${p.name} è di nuovo fra le tue isole.`);
+    } catch (e) {
+      failed('Isola non rimessa')(e);
+    }
+  }
+  async function drop(l) {
+    const { name } = l.profile;
+    if (!(await confirm(`Eliminare i file di ${name}?`, `${l.worlds ? `Dentro ${l.worlds === 1 ? 'c’è un mondo' : `ci sono ${l.worlds} mondi`}. ` : ''}Vanno nel cestino di NovaCraft: hai 30 giorni per ripensarci, poi lo spazio si libera da solo.`, 'Elimina', { danger: true }))) return;
+    try {
+      const token = await invoke('forget_island', { id: l.profile.id });
+      gone(l);
+      toast(`File di ${name} nel cestino.`, { time: 15000, action: { label: 'Annulla', run: () => invoke('undo_remove', { token }).then(changed).catch(failed('Non riesco ad annullare')) } });
+    } catch (e) {
+      failed('Non eliminata')(e);
+    }
+  }
+  draw();
+  const close = dialog('Isole tolte', list, [button('Chiudi', { kind: 'go', onclick: () => close() })]);
 }
 
 /** La console del gioco, oppure (con `server`) quella del server, dove si può anche scrivere. */

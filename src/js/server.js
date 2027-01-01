@@ -4,6 +4,7 @@ import { invoke, listen, openWeb } from './api.js';
 import { scene } from './scene.js';
 import { emit, on, reloadStore, state } from './state.js';
 import { ago, button, confirm, dialog, failed, h, toast } from './ui/dom.js';
+import { askName, isStranger } from './views/hello.js';
 import { skinOf } from './views/player.js';
 
 export const servers = {
@@ -34,6 +35,8 @@ export const hasPlugins = (s) => ['paper', 'purpur'].includes(s?.software);
 export const hasAddons = (s) => s && s.software !== 'vanilla';
 
 export const activeServer = () => servers.list.find((s) => s.id === servers.active) || servers.list[0];
+/** Il server in cui sto entrando da qui: il gioco si sta ancora preparando. */
+export const entering = { id: '' };
 export const isLive = (s) => !!s && servers.live.status !== 'off' && servers.live.id === s.id;
 
 function apply(boot) {
@@ -248,6 +251,8 @@ export async function stopServer() {
 export async function openInvite(text, eager = false) {
   try {
     const invite = await invoke('visit_read', { text });
+    // Chi arriva per la prima volta da un invito si chiamerebbe Steve, come tutti gli altri.
+    if (isStranger()) await askName({ invited: true });
     Object.assign(visit, { status: '', card: null, why: '', strangers: [], invite, code: text, eager });
     emit('go', 'visit');
   } catch (e) {

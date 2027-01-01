@@ -5,7 +5,7 @@ import { progressText } from '../play.js';
 import { scene, thumbInto } from '../scene.js';
 import { isLive, reloadServers, servers, SOFTWARE, updateServer } from '../server.js';
 import { emit, latestRelease, on, reloadStore, state } from '../state.js';
-import { button, confirm, failed, fill, h, segmented, toast } from '../ui/dom.js';
+import { button, confirm, failed, fill, h, onEnter, segmented, toast } from '../ui/dom.js';
 import { BIOME_IDS } from '../world/islands.js';
 import { lookPicker, ramField } from './island.js';
 import { closeSheet, field, openSheet } from './sheet.js';
@@ -66,7 +66,7 @@ export function newServer() {
   let offered = [];
   const preview = () => scene.show({ biome: draft.biome, seed: draft.seed });
 
-  const name = h('input', { type: 'text', maxLength: 32, placeholder: 'Gli Esploratori', spellcheck: false, autocomplete: 'off' });
+  const name = onEnter(h('input', { type: 'text', maxLength: 32, placeholder: 'Gli Esploratori', spellcheck: false, autocomplete: 'off' }), () => !make.disabled && create());
   const extra = h('div.stack');
   const advanced = h('button.link', { type: 'button', onclick: () => { advancedOn = !advancedOn; drawKind(); } });
   let advancedOn = false;
@@ -75,6 +75,7 @@ export function newServer() {
 
   function drawKind() {
     advanced.hidden = !['plain', 'plugins'].includes(kind);
+    worldField.hidden = kind === 'modpack'; // lì il mondo è sempre nuovo
     advanced.textContent = advancedOn ? 'Fai scegliere a NovaCraft' : 'Scelgo io il programma: Vanilla, Paper, Purpur, Fabric, Forge…';
     software = null;
     if (kind === 'island') {
@@ -104,8 +105,8 @@ export function newServer() {
   }
   invoke('server_worlds').then((list) => { offered = list; if (worldChoice === 'copy') { world = list[0] || null; drawWorld(); } }, console.error);
 
+  const worldField = h('div.field', h('span.label', 'Mondo'), worldMode, worldBox);
   const footer = h('div.row');
-  const busy = h('p.hint');
   const make = button('Crea server', { kind: 'go', onclick: create });
   fill(footer, button('Annulla', { onclick: closeSheet }), make);
   const kinds = choices(KINDS, kind, (k) => { kind = k; make.lastChild.textContent = k === 'modpack' ? 'Scegli il modpack' : 'Crea server'; drawKind(); drawWorld(); }, 'Che server vuoi?');
@@ -134,7 +135,7 @@ export function newServer() {
   }
 
   const shut = openSheet('Nuovo server', {
-    body: [field('Nome', name), h('div.field', h('span.label', 'Che server vuoi?'), kinds, advanced), extra, h('div.field', h('span.label', 'Mondo'), worldMode, worldBox), lookPicker(draft, preview), busy],
+    body: [field('Nome', name), h('div.field', h('span.label', 'Che server vuoi?'), kinds, advanced), extra, worldField, lookPicker(draft, preview)],
     footer: [footer],
     close: () => {
       picker.off();
@@ -174,7 +175,7 @@ export function editServer(server) {
   const draft = { ...server };
   const live = isLive(server);
   const preview = () => scene.show({ biome: draft.biome, seed: draft.seed });
-  const name = h('input', { type: 'text', maxLength: 32, value: draft.name, spellcheck: false, autocomplete: 'off' });
+  const name = onEnter(h('input', { type: 'text', maxLength: 32, value: draft.name, spellcheck: false, autocomplete: 'off' }), () => save());
   const software = softwarePicker(draft);
   const picker = versionPicker(draft.version, (id) => { draft.version = id; software.check(); });
 

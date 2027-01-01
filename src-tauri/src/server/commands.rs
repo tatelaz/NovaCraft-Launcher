@@ -170,6 +170,7 @@ async fn from_modpack(app: &tauri::AppHandle, draft: Server, project: Option<Str
                     version: pack.game_version.clone(),
                     loader: pack.loader.id().into(),
                     loader_version: pack.loader_version.clone(),
+                    unfinished: true,
                     ..Profile::default()
                 })?
                 .id;
@@ -198,6 +199,7 @@ async fn from_modpack(app: &tauri::AppHandle, draft: Server, project: Option<Str
         let mut store = session.store();
         if let Ok(p) = store.profile_mut(&island.id) {
             p.invite = format!("mio:{}", server.id);
+            p.unfinished = false;
         }
         store.save()?;
         servers.store().save()?;
@@ -261,7 +263,7 @@ pub struct Removed {
 
 /// Toglie un server. La sua cartella va nel cestino del launcher, mondo compreso.
 #[tauri::command]
-pub async fn server_remove(servers: State<'_, Servers>, id: String) -> Res<Removed> {
+pub async fn server_remove(session: State<'_, Session>, servers: State<'_, Servers>, id: String) -> Res<Removed> {
     if servers.is_using(&id) {
         return Err("Spegni il server prima di eliminarlo".to_string());
     }
@@ -271,12 +273,33 @@ pub async fn server_remove(servers: State<'_, Servers>, id: String) -> Res<Remov
     let mut store = servers.store();
     store.servers.retain(|s| s.id != id);
     store.save()?;
+    drop(store);
+    // L'isola per entrarci non si vede da nessuna parte: resterebbe lì a occupare spazio
+    // per sempre. Diventa un'isola tolta, che si ritrova nelle Impostazioni.
+    let mut islands = session.store();
+    if let Some(own) = own_island(&islands.profiles, &id) {
+        islands.remove(&own)?;
+        islands.save()?;
+    }
     Ok(Removed { server, token })
 }
 
+/// L'isola nascosta con cui chi ospita entra in quel server.
+fn own_island<'a>(all: impl IntoIterator<Item = &'a Profile>, server: &str) -> Option<String> {
+    let invite = format!("mio:{}", server);
+    all.into_iter().find(|p| p.hidden && p.invite == invite).map(|p| p.id.clone())
+}
+
 #[tauri::command]
-pub fn server_restore(servers: State<'_, Servers>, removed: Removed) -> Res<()> {
+pub fn server_restore(session: State<'_, Session>, servers: State<'_, Servers>, removed: Removed) -> Res<()> {
     files::restore(&removed.token)?;
+    {
+        let mut islands = session.store();
+        if let Some(own) = own_island(islands.removed.iter().map(|r| &r.profile), &removed.server.id) {
+            islands.bring_back(&own);
+            islands.save()?;
+        }
+    }
     let mut store = servers.store();
     if store.get(&removed.server.id).is_err() {
         store.active = removed.server.id.clone();

@@ -3,7 +3,7 @@
 use flate2::read::GzDecoder;
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::utils;
 
@@ -68,6 +68,112 @@ fn read_world(dir: &Path, sizes: bool) -> World {
         }
     }
     world
+}
+
+// ---------- Portare i mondi in giro ----------
+
+/// Al posto dell'isola, per i mondi del Minecraft ufficiale.
+pub const OFFICIAL: &str = "minecraft";
+
+/// Dove tiene i suoi file il launcher di Mojang.
+pub fn official_dir() -> PathBuf {
+    let name = if cfg!(target_os = "macos") { "minecraft" } else { ".minecraft" };
+    let base = if cfg!(any(windows, target_os = "macos")) { utils::get_novacraft_dir().parent().map(Path::to_path_buf) } else { dirs::home_dir() };
+    base.unwrap_or_default().join(name)
+}
+
+/// Un mondo che si può portare su un'isola.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Offer {
+    /// L'isola in cui sta, oppure `OFFICIAL`.
+    pub from: String,
+    pub from_name: String,
+    pub folder: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub last_played: u64,
+}
+
+pub fn offers(islands: Vec<(String, String, PathBuf)>) -> Vec<Offer> {
+    let official = (OFFICIAL.to_string(), "Minecraft ufficiale".to_string(), official_dir());
+    let mut all: Vec<Offer> = std::iter::once(official)
+        .chain(islands)
+        .flat_map(|(from, from_name, dir)| {
+            list(&dir, false).into_iter().map(move |w| Offer {
+                from: from.clone(),
+                from_name: from_name.clone(),
+                folder: w.folder,
+                name: w.name,
+                version: w.version,
+                last_played: w.last_played,
+            })
+        })
+        .collect();
+    // Prima quelli del gioco ufficiale: di solito è per loro che si viene qui.
+    all.sort_by_key(|o| (o.from != OFFICIAL, std::cmp::Reverse(o.last_played)));
+    all
+}
+
+/// La cartella di un mondo, se nessuno ci sta giocando: mentre è aperto cambia di continuo,
+/// e una copia verrebbe rotta.
+pub fn closed(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
+    let world = game_dir.join("saves").join(utils::bare_file_name(folder)?);
+    if !world.join("level.dat").is_file() {
+        return Err("Mondo non trovato".to_string());
+    }
+    let lock = world.join("session.lock");
+    // Il gioco tiene questo file tutto per sé: se non si legge, il mondo è aperto.
+    if lock.is_file() && std::fs::read(&lock).is_err() {
+        return Err("Questo mondo è aperto in Minecraft: chiudi il gioco e riprova".to_string());
+    }
+    Ok(world)
+}
+
+/// Un posto libero fra i mondi: mai sopra uno che c'è già.
+pub fn free_place(saves: &Path, name: &str) -> PathBuf {
+    let mut target = saves.join(name);
+    let mut n = 2;
+    while target.exists() {
+        target = saves.join(format!("{} ({})", name, n));
+        n += 1;
+    }
+    target
+}
+
+/// Copia la cartella di un mondo fra quelli di un'isola.
+pub fn bring(world: &Path, game_dir: &Path) -> Result<(), String> {
+    let name = world.file_name().map(|n| utils::safe_world_name(&n.to_string_lossy())).unwrap_or_default();
+    let saves = game_dir.join("saves");
+    let _ = std::fs::create_dir_all(&saves);
+    if utils::free_space(&saves).is_some_and(|free| free < utils::dir_size(world) + (512 << 20)) {
+        return Err("Sul disco non c'è abbastanza spazio per questo mondo".to_string());
+    }
+    let target = free_place(&saves, &name);
+    crate::server::setup::copy_folder(world, &target).inspect_err(|_| drop(std::fs::remove_dir_all(&target)))
+}
+
+/// Chiude un mondo in un file zip, dentro `dir`. Restituisce il file.
+pub fn zip(world: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("Non riesco a preparare il file: {}", e);
+    let info = read_world(world, false);
+    let name = utils::safe_world_name(&info.name);
+    let mut file = dir.join(format!("{}.zip", name));
+    let mut n = 2;
+    while file.exists() {
+        file = dir.join(format!("{} ({}).zip", name, n));
+        n += 1;
+    }
+    let partial = file.with_extension("zip.part");
+    let write = || -> Result<(), String> {
+        let out = std::fs::File::create(&partial).map_err(|e| fail(&e))?;
+        let mut zip = zip::ZipWriter::new(std::io::BufWriter::new(out));
+        add_folder(&mut zip, world, &name).map_err(|e| fail(&e))?;
+        zip.finish().map_err(|e| fail(&e))?.flush().map_err(|e| fail(&e))?;
+        std::fs::rename(&partial, &file).map_err(|e| fail(&e))
+    };
+    write().inspect_err(|_| drop(std::fs::remove_file(&partial)))?;
+    Ok(file)
 }
 
 /// Le copie in zip delle versioni prima della 1.0.6: servono solo a provare che si rileggono.
@@ -274,6 +380,31 @@ mod tests {
         assert_eq!(archive.len(), 2);
         assert!(archive.by_name("Mondo/region/r.mca").is_ok());
         assert!(backup(&dir, "../fuori", "x").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worlds_move_without_covering_others() {
+        let dir = std::env::temp_dir().join(format!("novacraft-porta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        for (game, text) in [(&a, "uno"), (&b, "due")] {
+            std::fs::create_dir_all(game.join("saves/Mondo/region")).unwrap();
+            std::fs::write(game.join("saves/Mondo/level.dat"), text).unwrap();
+            std::fs::write(game.join("saves/Mondo/session.lock"), "x").unwrap();
+        }
+        bring(&closed(&a, "Mondo").unwrap(), &b).unwrap();
+        assert_eq!(std::fs::read_to_string(b.join("saves/Mondo/level.dat")).unwrap(), "due");
+        assert_eq!(std::fs::read_to_string(b.join("saves/Mondo (2)/level.dat")).unwrap(), "uno");
+        assert!(!b.join("saves/Mondo (2)/session.lock").exists());
+        assert!(closed(&a, "../b").is_err() && closed(&a, "Altro").is_err());
+        // Lo zip da mandare a un amico contiene il mondo in una cartella, e non ne copre un altro
+        let first = zip(&a.join("saves/Mondo"), &dir).unwrap();
+        assert_ne!(zip(&a.join("saves/Mondo"), &dir).unwrap(), first);
+        let mut inside = zip::ZipArchive::new(std::fs::File::open(first).unwrap()).unwrap();
+        assert!(inside.len() == 1 && inside.by_name("Mondo/level.dat").is_ok());
+        let all = offers(vec![("i".into(), "Isola".into(), b.clone())]);
+        assert_eq!(all.iter().filter(|o| o.from == "i").count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

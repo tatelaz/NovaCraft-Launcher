@@ -3,16 +3,20 @@
 import { invoke } from '../api.js';
 import { isModded, LOADERS, loaderName, works } from '../loaders.js';
 import { scene, thumbInto } from '../scene.js';
-import { active, emit, islands, latestRelease, reloadStore, state, updateProfile } from '../state.js';
-import { button, confirm, failed, h, ico, segmented, toast } from '../ui/dom.js';
+import { emit, islands, latestRelease, profileOf, reloadStore, state, updateProfile } from '../state.js';
+import { button, confirm, failed, h, ico, onEnter, plural, segmented, toast } from '../ui/dom.js';
 import { BIOME_IDS, BIOMES } from '../world/islands.js';
+import { landOf } from '../world/lands.js';
 import { closeSheet, field, openSheet } from './sheet.js';
 import { versionPicker } from './versions.js';
 
 const gb = (mb) => `${(mb / 1024).toLocaleString('it-IT', { maximumFractionDigits: 1 })} GB`;
 
-/** L'aspetto di un'isola (o di un server): ambiente e forma. */
-export function lookPicker(draft, preview) {
+/**
+ * L'aspetto di un'isola (o di un server): ambiente e forma. `own` = il terreno viene da un
+ * mondo vero: la forma non si può cambiare, l'ambiente decide solo cielo e colori.
+ */
+export function lookPicker(draft, preview, own = false) {
   const biomes = h('div.biomes', { role: 'radiogroup', 'aria-label': 'Aspetto dell’isola' });
   const draw = () =>
     biomes.replaceChildren(
@@ -23,7 +27,7 @@ export function lookPicker(draft, preview) {
     );
   draw();
   const shuffle = button('Cambia forma', { icon: 'refresh', kind: 'small', onclick: () => { draft.seed = 1 + Math.floor(Math.random() * 99999); draw(); preview(); } });
-  return h('div.field', h('div.row.between', h('span.label', 'Aspetto'), shuffle), biomes);
+  return h('div.field', h('div.row.between', h('span.label', own ? 'Cielo e colori' : 'Aspetto'), !own && shuffle), biomes, own && h('p.hint', 'La forma è quella del tuo mondo: la cambi con Costruisci, o dalla Mappa.'));
 }
 
 /** Quanta memoria usare: automatica o scelta a mano. */
@@ -54,10 +58,10 @@ export function openIsland(profile) {
     : { name: '', biome: unused || BIOME_IDS[Math.floor(Math.random() * BIOME_IDS.length)], seed: 1 + Math.floor(Math.random() * 9999), version: latestRelease(), loader: 'vanilla', ramMb: 0 };
   const preview = () => scene.show({ ...draft });
 
-  const look = lookPicker(draft, preview);
+  const look = lookPicker(draft, preview, !isNew && !!landOf(profile)?.world);
 
   // Nome
-  const name = h('input', { id: 'isle-name', type: 'text', maxLength: 32, value: draft.name, placeholder: 'Survival, PvP, Costruzioni…', spellcheck: false, autocomplete: 'off' });
+  const name = onEnter(h('input', { id: 'isle-name', type: 'text', maxLength: 32, value: draft.name, placeholder: 'Survival, PvP, Costruzioni…', spellcheck: false, autocomplete: 'off' }), () => save());
   name.addEventListener('input', () => (draft.name = name.value));
 
   // Mod
@@ -75,12 +79,19 @@ export function openIsland(profile) {
     }));
     const name = loaderName(draft.loader);
     const wrong = isModded(draft) ? owned.filter((m) => m.enabled && !works(m, draft.loader, draft.version)) : [];
+    const moving = movingMods();
     const pinned = !isNew && draft.loaderVersion && draft.loader === profile.loader && draft.version === profile.version;
-    loaderHint.classList.toggle('bad', !!(exists[draft.loader] === false || wrong.length));
+    loaderHint.classList.toggle('bad', !!(exists[draft.loader] === false || (wrong.length && !moving)));
     if (exists[draft.loader] === false) loaderHint.textContent = `${name} non esiste per la ${draft.version}: scegli un’altra versione o un altro tipo di mod.`;
+    else if (moving) loaderHint.textContent = `${moving === 1 ? 'La tua mod la porto io' : `Le tue ${moving} mod le porto io`} alla ${draft.version}, per ${name}. Quelle che lì non esistono le spengo: non si perdono.`;
     else if (wrong.length) loaderHint.textContent = `Su quest’isola ${wrong.length === 1 ? 'c’è una mod che con' : `ci sono ${wrong.length} mod che con`} ${name} non ${wrong.length === 1 ? 'funziona' : 'funzionano'}: ${wrong.slice(0, 3).map((m) => m.name).join(', ')}${wrong.length > 3 ? '…' : ''}`;
     else if (pinned) loaderHint.replaceChildren(`Uso ${name} ${draft.loaderVersion}, quella scelta dal modpack. `, h('button.link', { type: 'button', onclick: () => { draft.loaderVersion = ''; drawLoaders(); } }, 'Passa all’ultima'));
     else loaderHint.textContent = isModded(draft) ? 'Si installa da solo, e le mod te le mostro già adatte.' : 'Puoi cambiare idea quando vuoi.';
+  }
+  /** Quante mod accese devono seguire l'isola, se si salva adesso. */
+  function movingMods() {
+    if (isNew || !isModded(draft) || (draft.version === profile.version && draft.loader === profile.loader)) return 0;
+    return owned.filter((m) => m.enabled).length;
   }
   async function checkLoaders() {
     const seq = ++check;
@@ -99,7 +110,11 @@ export function openIsland(profile) {
 
   const patch = () => ({ name: draft.name.trim() || BIOMES[draft.biome].name, biome: draft.biome, seed: draft.seed, version: draft.version, loader: draft.loader, loaderVersion: draft.loaderVersion || '', ramMb: draft.ramMb });
 
+  let done = false;
+  let saving = false;
   async function save() {
+    if (saving) return;
+    saving = true;
     try {
       if (isNew) {
         const made = await invoke('create_profile', { draft: patch() });
@@ -109,22 +124,29 @@ export function openIsland(profile) {
         emit('active');
         toast(`${made.name} è pronta: premi il pulsante per installarla.`);
       } else {
+        const moving = movingMods();
         await updateProfile(profile.id, patch());
+        if (moving) moveMods(profile.id);
       }
+      done = true;
       shut();
     } catch (e) {
       failed('Isola non salvata')(e);
     }
+    saving = false;
   }
+  /** Si è cambiato qualcosa che chiudendo andrebbe perso? */
+  const touched = () => !isNew && Object.entries(patch()).some(([k, v]) => v !== (k === 'loaderVersion' ? profile[k] || '' : profile[k]));
 
   async function remove() {
-    const ok = await confirm(`Togliere ${profile.name}?`, 'L’isola sparisce dal launcher, ma i suoi mondi e le sue mod restano nella loro cartella sul computer.', 'Togli isola', { danger: true });
+    done = true; // qualunque cosa si decida, non è una modifica da salvare
+    const ok = await confirm(`Togliere ${profile.name}?`, 'Sparisce dall’elenco, ma i suoi mondi e le sue mod restano sul computer: la ritrovi in Impostazioni, fra le isole tolte.', 'Togli isola', { danger: true });
     if (!ok) return;
     try {
       const gone = await invoke('remove_profile', { id: profile.id });
       shut();
       await reloadStore();
-      toast(`${gone.name} non c’è più.`, { action: { label: 'Annulla', run: () => invoke('restore_profile', { profile: gone }).then(reloadStore).catch(failed('Isola non ripristinata')) } });
+      toast(`${gone.name} non c’è più.`, { action: { label: 'Annulla', run: () => invoke('restore_profile', { id: gone.id }).then(reloadStore).catch(failed('Isola non ripristinata')) } });
     } catch (e) {
       failed('Isola non eliminata')(e);
     }
@@ -157,8 +179,24 @@ export function openIsland(profile) {
     footer: [button('Annulla', { onclick: closeSheet }), button(isNew ? 'Crea isola' : 'Salva', { kind: 'go', onclick: save })],
     close: () => {
       picker.off();
+      // Uscire per sbaglio non deve buttare via le scelte fatte.
+      if (!done && touched()) toast(`Le modifiche a ${profile.name} non sono salvate.`, { time: 12000, action: { label: 'Salvale', run: save } });
     },
   });
   preview();
   if (isNew) name.focus();
+}
+
+/** L'isola ha cambiato Minecraft o tipo di mod: le mod la seguono, e si racconta com'è andata. */
+async function moveMods(id) {
+  try {
+    const { changed, off } = await invoke('content_follow', { id });
+    const p = profileOf(id);
+    const bits = [changed > 0 && `${plural(changed, 'mod portata', 'mod portate')} alla ${p.version}.`, off.length > 0 && `${off.length === 1 ? 'Una lì non esiste ancora, e l’ho spenta' : `${off.length} lì non esistono ancora, e le ho spente`}: ${off.slice(0, 5).join(', ')}${off.length > 5 ? '…' : ''}.`];
+    if (bits.some(Boolean)) toast(`${p.name}: ${bits.filter(Boolean).join(' ')}`, { time: 15000, action: off.length ? { label: 'Guarda', run: () => emit('go', 'mods-installed') } : undefined });
+  } catch (e) {
+    if (e === 'annullato') toast('Le mod sono rimaste com’erano: aggiornale da Mod, prima di giocare.');
+    else failed('Non riesco a portare le mod sulla versione nuova')(e);
+  }
+  emit('installed');
 }

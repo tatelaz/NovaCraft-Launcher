@@ -506,6 +506,9 @@ async fn close_door(app: &tauri::AppHandle, id: &str) {
 /// Una copia del server com'è adesso. Se è acceso, prima gli si fa salvare tutto.
 /// Va chiamata da un thread qualsiasi, non da quello della pagina.
 pub fn snapshot(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
+    // Due insieme si farebbero i dispetti: una riaccende i salvataggi mentre l'altra copia.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _alone = lock(&ONE);
     let servers = app.state::<Servers>();
     let server = servers.server(id)?;
     if server.relay.is_none() {

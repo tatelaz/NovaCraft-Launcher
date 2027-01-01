@@ -7,12 +7,13 @@ import { invoke, isMac, onFileDrop, windowAction } from './api.js';
 import { isModded, loaderName } from './loaders.js';
 import { report, startListening, syncScene } from './play.js';
 import { scene } from './scene.js';
-import { activeServer, closeOldDoors, listenServers, openInvite, reloadServers, servers, stopServer } from './server.js';
+import { activeServer, closeOldDoors, isLive, listenServers, openInvite, reloadServers, servers, stopServer } from './server.js';
 import { active, applyStore, emit, latestRelease, loadVersions, on, reloadStore, state, updateProfile } from './state.js';
 import { button, dialog, failed, fill, h, plural, toast } from './ui/dom.js';
 import { LOGO } from './ui/icons.js';
 import { offerUpdate, tellNews, update, watchUpdates } from './update.js';
 import { hashString, BIOME_IDS } from './world/islands.js';
+import { askName, isStranger } from './views/hello.js';
 import { home } from './views/home.js';
 import { mods } from './views/mods.js';
 import { faceOf, loadSkin, openPlayer, useSkin } from './views/player.js';
@@ -120,9 +121,20 @@ function drawBar() {
   document.querySelector('#bar > .btn.bare').dataset.go = 'settings';
 }
 
-/** Col server acceso, chiudere la finestra è una scelta: gli amici sono dentro. */
+/**
+ * Chiudere la finestra a volte è una scelta: col server acceso gli amici sono dentro, e
+ * mentre si scarica ci si fermerebbe a metà.
+ */
 function closeWindow() {
-  if (servers.live.status === 'off') return windowAction('close');
+  if (servers.live.status === 'off') {
+    if (state.game.status !== 'preparing') return windowAction('close');
+    const pack = state.game.profileId === 'modpack' || state.game.profileId === 'server-new';
+    const shut = dialog('Sto ancora preparando', h('p', pack ? 'Se chiudi adesso il modpack resta a metà, e la prossima volta si ricomincia da capo.' : 'Se chiudi adesso mi fermo. Quello che è già arrivato resta: la prossima volta riparto da lì.'), [
+      button('Chiudi lo stesso', { onclick: () => windowAction('close') }),
+      button('Aspetto', { kind: 'go', onclick: () => shut() }),
+    ]);
+    return;
+  }
   const name = servers.list.find((s) => s.id === servers.live.id)?.name || 'Il server';
   const close = dialog(`${name} è acceso`,
     h('p', 'Puoi chiudere la finestra e lasciarlo andare: trovi NovaCraft fra le icone vicino all’orologio. Oppure lo spengo ed esco.'),
@@ -200,10 +212,18 @@ async function fillVersions() {
   for (const p of state.profiles.filter((x) => !x.version)) await updateProfile(p.id, { version: latest });
 }
 
+const refreshVersions = () => loadVersions(true).then(fillVersions).catch(console.error);
+
+/** Nelle pagine di un server i file trascinati sono per lui, non per l'isola. */
+function dropTarget() {
+  const server = route === 'server' || route.startsWith('server-') ? activeServer() : null;
+  return server && route !== 'server-modpacks' ? { ...server, server: true } : active();
+}
+
 async function handleDrop(paths) {
-  const p = active();
+  const p = dropTarget();
   const done = await invoke('import_files', { id: p.id, paths }).catch((e) => (failed('File non importati')(e), []));
-  const NAMES = { mod: ['mod', 'mod'], shader: ['shader', 'shader'], resourcepack: ['texture', 'texture'], world: ['mondo', 'mondi'] };
+  const NAMES = { mod: ['mod', 'mod'], plugin: ['plugin', 'plugin'], shader: ['shader', 'shader'], resourcepack: ['texture', 'texture'], world: ['mondo', 'mondi'] };
   const good = {};
   for (const f of done) {
     if (f.error) toast(`${f.name}: ${f.error}.`, { error: true });
@@ -213,18 +233,19 @@ async function handleDrop(paths) {
       const name = f.name.replace(/\.mrpack$/i, '');
       invoke('modpack_install', { name, biome: BIOME_IDS[hashString(name) % BIOME_IDS.length], project: null, path: f.path })
         .then(reloadStore)
-        .then(() => toast(`${name} è pronta: premi il pulsante per partire.`), failed(`${name} non installato`));
+        .then(() => toast(`${name} è pronta: premi il pulsante per partire.`), (e) => e !== 'annullato' && failed(`${name} non installato`)(e));
     } else good[f.kind] = (good[f.kind] || 0) + 1;
   }
   const list = Object.entries(good).map(([k, n]) => plural(n, ...NAMES[k]));
   if (!list.length) return;
   let note = '';
   const loader = done.find((f) => !f.error && f.loader)?.loader;
-  if (loader && !isModded(p)) {
+  if (p.server) note = isLive(p) ? ' Vale dalla prossima accensione.' : '';
+  else if (loader && !isModded(p)) {
     await updateProfile(p.id, { loader });
     note = ` Ho acceso le mod su quest’isola, con ${loaderName(loader)}.`;
   }
-  if (good.mod && p.loaderVersion) await reloadStore();
+  if (good.mod && p.loaderVersion && !p.server) await reloadStore();
   toast(`Aggiunto a ${p.name}: ${list.join(' e ')}.${note}`);
   emit('imported');
   emit('installed');
@@ -261,19 +282,25 @@ async function start() {
   on('server-modpack', ({ draft, hit }) => serverFromModpack(draft, hit));
   syncScene();
   drawBar();
-  go(boot.exit && servers.live.status !== 'off' ? 'server' : 'home');
+  // Chi riapre la finestra col server acceso torna per quello.
+  go(servers.live.status !== 'off' ? 'server' : 'home');
   requestAnimationFrame(() => requestAnimationFrame(() => invoke('window_ready')));
 
   loadSkin().then(() => scene.greet());
+  const stranger = !boot.exit && !moved && isStranger();
   if (boot.exit) report(boot.exit);
   else if (moved) welcome().catch(console.error);
   else if (boot.news !== null && boot.news !== undefined) tellNews(boot.news);
+  else if (stranger && !serverBoot?.opened) askName();
   if (serverBoot?.opened) openInvite(serverBoot.opened);
   for (const k of servers.live.knocks) emit('knock', k); // chi bussava mentre la finestra non c'era
   watchTroubles().catch(console.error);
-  watchUpdates(!boot.exit && !moved);
+  watchUpdates(!boot.exit && !moved && servers.live.status === 'off');
   // Prima l'elenco salvato (immediato), poi quello aggiornato da Mojang.
-  loadVersions(false).then(fillVersions).catch(console.error).then(() => loadVersions(true)).then(fillVersions).catch(console.error);
+  loadVersions(false).then(fillVersions).catch(console.error).then(refreshVersions);
+  // Aperto senza internet: appena torna si recupera, senza dover riavviare.
+  addEventListener('online', refreshVersions);
+  on('retry-versions', refreshVersions);
 
   const drop = document.getElementById('drop');
   onFileDrop({ over: () => (drop.hidden = false), leave: () => (drop.hidden = true), drop: handleDrop }).catch(console.error);

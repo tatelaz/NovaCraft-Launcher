@@ -1,10 +1,11 @@
 // I mondi dell'isola: entrarci subito e farne una copia di sicurezza.
 
 import { image, invoke } from '../api.js';
-import { enterWorld } from '../play.js';
+import { enterWorld, play } from '../play.js';
 import { thumbInto } from '../scene.js';
 import { active, emit, on, state } from '../state.js';
-import { ago, button, bytes, confirm, dialog, failed, fill, h, toast } from '../ui/dom.js';
+import { ago, button, bytes, confirm, dialog, failed, fill, h, more, toast } from '../ui/dom.js';
+import { bringWorlds, sendWorld } from './bring.js';
 import { head } from './head.js';
 import { islandFromWorld } from './worldisle.js';
 
@@ -61,7 +62,7 @@ function openCopies(p, world, redraw) {
 }
 
 export function worlds(page) {
-  const top = head('Mondi', button('Apri cartella', { icon: 'folder', onclick: () => invoke('open_folder', { id: active().id, folder: 'saves' }).catch(failed('Cartella non aperta')) }));
+  const top = head('Mondi', button('Porta un mondo', { icon: 'download', title: 'Dal Minecraft ufficiale o da un’altra isola', onclick: () => bringWorlds(active()) }), button('Apri cartella', { icon: 'folder', onclick: () => invoke('open_folder', { id: active().id, folder: 'saves' }).catch(failed('Cartella non aperta')) }));
   const body = h('div.scroll');
   page.append(h('section.view', top.el, body));
   let seq = 0;
@@ -75,33 +76,62 @@ export function worlds(page) {
     ]);
     if (mine !== seq) return;
     if (!list.length) {
-      return void fill(body, h('div.blank', h('h2', 'Nessun mondo, per ora'), h('p', 'Avvia il gioco e creane uno: comparirà qui. Se ne hai scaricato uno in un file zip, trascinalo su questa finestra.')));
+      return void fill(body, h('div.blank', h('h2', 'Nessun mondo, per ora'), h('p', 'Avvia il gioco e creane uno: comparirà qui. Se ne hai già uno, portalo: dal Minecraft ufficiale, da un’altra isola, o trascinando qui lo zip o la cartella.'), button('Porta un mondo', { icon: 'download', kind: 'go', onclick: () => bringWorlds(p) })));
     }
     const direct = !!summary?.world; // questa versione sa entrare subito in un mondo
     fill(body, h('div.worlds', list.map((w) => {
-      const isle = w.readable && button('Isola', { icon: 'spark', kind: 'small', title: 'Fai diventare questo mondo la tua isola' });
-      if (isle) {
-        isle.addEventListener('click', async () => {
-          isle.disabled = true;
-          try {
-            await islandFromWorld(p, w);
-            emit('go', 'home');
-            toast('Ecco il pezzo di mondo dove hai vissuto di più. Per sceglierne un altro apri la Mappa.', { time: 12000 });
-          } catch (e) {
-            isle.disabled = false;
-            failed('Isola non creata')(e);
-          }
-        });
-      }
       const facts = [w.hardcore ? 'Hardcore' : MODES[w.mode] || '', w.version && `Minecraft ${w.version}`, bytes(w.size)].filter(Boolean);
       return h('article.world',
         w.icon ? h('img', { src: image('world', p.id, w.folder), alt: '' }) : thumbInto(h('img.isle-pic', { alt: '' }), p.biome, p.seed, p),
         h('div.text', h('h2', w.name), h('p', facts.join(', ')), h('small', `Giocato ${ago(w.lastPlayed)}`)),
-        h('div.row', direct && button('Gioca', { icon: 'play', kind: 'go', disabled: state.game.status !== 'idle', onclick: () => enterWorld(w) }),
+        h('div.row',
+          button('Gioca', { icon: 'play', kind: 'go', disabled: state.game.status !== 'idle', title: direct ? undefined : `La ${p.version} non sa entrarci da sola: il mondo lo scegli nel menu del gioco`, onclick: () => (direct ? enterWorld(w) : (emit('go', 'home'), play())) }),
           w.readable && button('Mappa', { icon: 'map', kind: 'small', onclick: () => emit('go', { name: 'map', world: w }) }),
-          isle,
-          button('Copie', { icon: 'clock', kind: 'small', onclick: () => openCopies(p, w, draw) })));
+          button('Copie', { icon: 'clock', kind: 'small', onclick: () => openCopies(p, w, draw) }),
+          more([
+            w.readable && ['Fanne la mia isola', 'spark', () => becomeIsland(p, w)],
+            ['Copia su un’altra isola', 'copy', () => sendWorld(p, w)],
+            ['Fanne uno zip da mandare', 'upload', () => makeZip(p, w)],
+            ['Elimina', 'trash', () => remove(p, w)],
+          ], `Altro su ${w.name}`)));
     })));
+  }
+
+  async function becomeIsland(p, w) {
+    try {
+      await islandFromWorld(p, w);
+      emit('go', 'home');
+      toast('Ecco il pezzo di mondo dove hai vissuto di più. Per sceglierne un altro apri la Mappa.', { time: 12000 });
+    } catch (e) {
+      failed('Isola non creata')(e);
+    }
+  }
+
+  async function makeZip(p, w) {
+    const wait = toast(`Preparo ${w.name}…`, { time: 600000 });
+    try {
+      const file = await invoke('world_zip', { id: p.id, folder: w.folder });
+      toast(`${file} è nella cartella Download. Chi lo riceve lo trascina su NovaCraft, ed è pronto.`, { time: 12000 });
+    } catch (e) {
+      failed('Zip non riuscito')(e);
+    }
+    wait();
+  }
+
+  async function remove(p, w) {
+    if (!(await confirm(`Eliminare ${w.name}?`, 'Il mondo va nel cestino di NovaCraft insieme alle sue copie, e dopo 30 giorni sparisce per sempre.', 'Elimina mondo', { danger: true }))) return;
+    try {
+      const tokens = await invoke('world_remove', { id: p.id, folder: w.folder });
+      draw();
+      emit('installed');
+      const undo = async () => {
+        for (const token of tokens) await invoke('undo_remove', { token });
+        draw();
+      };
+      toast(`${w.name} eliminato.`, { time: 15000, action: { label: 'Annulla', run: () => undo().catch(failed('Mondo non ripristinato')) } });
+    } catch (e) {
+      failed(`${w.name} non eliminato`)(e);
+    }
   }
 
   const off = [on('active', draw), on('imported', draw), on('game', draw)];

@@ -83,6 +83,40 @@ export function toggle(checked, onchange, label) {
   });
 }
 
+/**
+ * I tre puntini: le cose che si fanno di rado, fuori dai piedi.
+ * `items` = [testo, icona, cosa fa]; una voce falsa si salta.
+ */
+export function more(items, label = 'Altro') {
+  const menu = h('div.menu', { role: 'menu', hidden: true });
+  const open = button('', { icon: 'more', title: label, kind: 'small' });
+  const outside = (e) => !el.contains(e.target) && show(false);
+  const keys = (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();
+    show(false);
+    open.focus();
+  };
+  const show = (yes) => {
+    menu.hidden = !yes;
+    open.setAttribute('aria-expanded', String(yes));
+    document[yes ? 'addEventListener' : 'removeEventListener']('pointerdown', outside, true);
+    if (yes) menu.scrollIntoView({ block: 'nearest' });
+  };
+  fill(menu, items.filter(Boolean).map(([text, name, run]) => h('button', { type: 'button', role: 'menuitem', onclick: () => { show(false); run(); } }, ico(name), h('b', text))));
+  open.setAttribute('aria-haspopup', 'menu');
+  open.addEventListener('click', () => show(menu.hidden));
+  const el = h('div.pick', { onkeydown: keys }, open, menu);
+  show(false);
+  return el;
+}
+
+/** In un campo di una riga, Invio fa quello che farebbe il pulsante. */
+export const onEnter = (input, run) => {
+  input.addEventListener('keydown', (e) => e.key === 'Enter' && run());
+  return input;
+};
+
 // ---------- Avvisi ----------
 
 const tray = () => document.getElementById('toasts');

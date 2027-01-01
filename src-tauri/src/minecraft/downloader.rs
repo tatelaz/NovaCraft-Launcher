@@ -46,7 +46,8 @@ pub fn http_client() -> reqwest::Client {
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
-    /// "check" (controllo), "download", "java" (estrazione) o "finish".
+    /// "check" (controllo), "download", "java" (estrazione), "mods" (qui `done` e `total`
+    /// contano le mod) o "finish".
     pub phase: &'static str,
     pub done: u64,
     pub total: u64,

@@ -7,6 +7,9 @@ import { button, failed, h, toast } from '../ui/dom.js';
 import { defaultSkin, face, isSlim, loadImage, restoreHoles, toCanvas } from '../world/skin.js';
 import { field, openOver } from './sheet.js';
 
+/** Minecraft accetta solo lettere, numeri e trattino basso. */
+export const cleanName = (text) => text.replace(/[^A-Za-z0-9_]/g, '').slice(0, 16);
+
 const faces = new Map();
 let current = { custom: false };
 
@@ -102,8 +105,7 @@ export function openPlayer() {
     scene.greet();
   }
   input.addEventListener('input', () => {
-    // Minecraft accetta solo lettere, numeri e trattino basso.
-    const clean = input.value.replace(/[^A-Za-z0-9_]/g, '');
+    const clean = cleanName(input.value);
     if (clean !== input.value) input.value = clean;
     clearTimeout(timer);
     timer = setTimeout(() => rename(clean).catch(failed('Nome non salvato')), 700);

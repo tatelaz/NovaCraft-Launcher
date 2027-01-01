@@ -171,7 +171,7 @@ input[type='range']::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 .hero > * { pointer-events: auto; }
 .isle { font-size: clamp(96px, 13vw, 176px); line-height: 0.76; overflow-wrap: anywhere; margin-left: -5px; padding-bottom: 0.08em; }
 .isle.long { font-size: clamp(64px, 8vw, 104px); line-height: 0.78; }
-.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-top: 18px; font-size: 18px; font-weight: 500; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; width: max-content; max-width: min(50vw, 640px); margin-top: 18px; font-size: 18px; font-weight: 500; }
 .meta .btn.quiet { padding: 0 7px; gap: 8px; }
 .actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: 16px; margin-top: clamp(20px, 4.5vh, 40px); }
 .actions .btn { min-height: 64px; margin-bottom: 8px; background: var(--panel); box-shadow: 0 6px 0 var(--edge); }
@@ -329,6 +329,8 @@ input[type='range']::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 .menu b { flex: 1; font-weight: 500; }
 .menu small { color: var(--ink-2); }
 .menu button:hover, .menu [aria-selected='true'] { background: var(--panel-2); }
+.menu[role='menu'] { left: auto; right: 0; z-index: 3; width: max-content; min-width: 220px; max-height: none; }
+.menu[role='menu'] .i { width: 22px; justify-content: center; color: var(--ink-2); }
 
 .filters { display: flex; align-items: center; gap: 12px; min-height: 46px; margin-bottom: 18px; }
 .search { flex: 1; display: flex; align-items: center; gap: 12px; padding-left: 14px; background: var(--panel); box-shadow: 0 4px 0 var(--edge); margin-bottom: 4px; }
@@ -516,4 +518,10 @@ textarea::placeholder { color: var(--ink-2); }
 .copy > div { display: grid; }
 .copy b { font-weight: 600; }
 .copy small { font-size: 14px; color: var(--ink-2); }
+.copy small.bad { color: var(--bad-ink); }
+.copy > .row { display: flex; flex: none; gap: 4px; }
+.copy .btn, .copy .done { flex: none; }
+.hello { display: flex; align-items: center; gap: 14px; }
+.hello .face { width: 56px; height: 56px; flex: none; image-rendering: pixelated; background: var(--panel-2); border-radius: 4px; corner-shape: notch; }
+.hello input { font-size: 20px; min-height: 56px; }
 .world .row { flex-wrap: wrap; }
