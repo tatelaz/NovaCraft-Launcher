@@ -2,7 +2,6 @@
 
 /** Più grande del vero: sull'isola deve essere il protagonista. */
 export const PLAYER_SCALE = 1.62;
-const PX = PLAYER_SCALE / 16;
 
 // nome, angolo minimo, dimensioni (in pixel skin), uv base, uv secondo strato, perno
 const parts = (slim) => {
@@ -30,7 +29,8 @@ function rotation(rx, ry, rz) {
 }
 const mul = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
 
-export function buildPlayer({ at, time, look, face, slim, hop, wave }) {
+export function buildPlayer({ at, time, look, face, slim, hop, wave, scale = PLAYER_SCALE }) {
+  const PX = scale / 16;
   const t = time * 0.001;
   const breathe = Math.sin(t * 1.7);
   const pose = {

@@ -7,14 +7,18 @@ Backend in Rust con **Tauri v2**, interfaccia in HTML/CSS/JavaScript senza frame
 ## Cosa sa fare
 
 - **Isole**: ognuna ha la sua versione di Minecraft, le sue mod, i suoi mondi e il suo aspetto (8 ambienti, forme infinite). Mentre il gioco si scarica, l'isola si costruisce blocco per blocco.
+- **La tua isola è il tuo mondo**: in Mondi, **Isola** prende il pezzo di mondo dove hai passato più tempo e lo fa galleggiare in Home (mondi dalla 1.18). Dopo ogni partita si aggiorna da sola.
+- **Costruisci sull'isola**: un centinaio di blocchi, alberi e casette già pronti, e l'isola si allarga fino a 45×45. Si gira trascinando, ci si avvicina con la rotella, Ctrl+Z annulla.
+- **Mappa del mondo** vista dall'alto, senza aprire il gioco. Cliccando un punto lo si può far diventare l'isola.
 - Scarica e avvia qualsiasi versione di Minecraft, anche **senza internet** se è già installata. Il Java giusto arriva da solo.
 - **Continua**: entra direttamente nell'ultimo mondo giocato (dalla 1.20).
 - **Fabric, Forge, NeoForge e Quilt**: si sceglie nel pannello dell'isola e si installano da soli. Forge va dalla 1.7.10 a oggi (più la 1.6.4), NeoForge dalla 1.20.1, Fabric e Quilt dalla 1.14.
 - **Mod, shader, texture e modpack** da Modrinth, con dipendenze, aggiornamenti e raccolte pronte ("Più fluido", "Più bello", "Più comodo"). La ricerca mostra solo ciò che funziona su quell'isola; se non ha ancora un tipo di mod, lo decide la prima che aggiungi.
 - **Trascina e rilascia**: mod, shader, texture, mondi in zip, modpack `.mrpack` e skin finiscono al posto giusto da soli.
-- **Mondi**: elenco con dettagli e copie di sicurezza in un clic. **Foto**: galleria degli screenshot.
+- **Copie dei mondi da sole**, dopo ogni partita: si salva solo ciò che è cambiato, e si torna indietro con un clic. **Foto**: galleria degli screenshot.
+- **Impostazioni uguali su ogni isola**: lingua, comandi, volume e visuale si cambiano una volta in gioco e valgono ovunque.
 - **Skin** dell'account col nome scelto oppure caricata da te (PNG, ma vanno bene anche JPEG e WebP), visibile nel launcher e in gioco.
-- Se il gioco va in crash, spiega la causa in parole semplici.
+- **Se il gioco non parte lo aggiusta da solo**: aggiunge la mod che manca, cambia versione a quelle che litigano, dà più memoria, spegne quella che fa cadere tutto, e riprova finché va ([come](#il-dottore)). Se non ci riesce rimette tutto com'era e spiega la causa in parole semplici.
 - **Server per gli amici in un clic**, gratis e senza toccare il router ([come funziona](#i-server)).
 - **Segnalazioni dal launcher**: in Impostazioni o nella finestra di un crash, senza account e senza aprire siti ([cosa viene inviato](#segnalazioni)).
 - Tutto ciò che si elimina si può annullare.
@@ -33,6 +37,7 @@ Scheda **Server** → **Crea server** → **Accendi**. In circa mezzo minuto è 
 - **Preset** (interruttori): approva chi entra, annulla i danni, anti-trucchi, meno lag, prepara il terreno, spegniti da solo, case e teletrasporti, chat vocale, skin, copie di sicurezza. Ogni tipo di server mostra solo quelli che funzionano lì.
 - **Mod e plugin** si aggiungono come nelle isole; le mod arrivano da sole anche agli amici. Quelle che non stanno su Modrinth passano dal computer di chi ospita, e l'amico deve dire di fidarsi.
 - **Copie del mondo** ogni giorno (le ultime 7), da ripristinare con un clic.
+- **Può passare di mano**: in Amici si affida il server a chi ci si fida. Quando vai via glielo passi con un clic e la partita continua sul suo computer ([la staffetta](#la-staffetta)).
 
 Cose da sapere:
 
@@ -41,7 +46,31 @@ Cose da sapere:
 - Le **skin** se le scambiano i launcher quando si entra, anche quelle caricate a mano: non serve un account né una mod. Chi arriva per la prima volta mentre stai già giocando lo vedi con la sua dal tuo prossimo ingresso (subito, se il server ha l'aggiunta per le skin e il nome è di un account).
 - Il server ascolta solo su `127.0.0.1`: da internet non si vede e non si aprono porte.
 
+### La staffetta
+
+Un server affidato a uno o più amici ("custodi") può essere ospitato da chiunque di loro, uno alla volta, con lo stesso link.
+
+- **Le copie viaggiano da sole**: appena si accende, ogni 8 minuti di gioco e quando si spegne. Passano solo i pezzi cambiati, controllati uno per uno.
+- **Passaggio al volo** (Minecraft dalla 1.20.5): chi è dentro resta sulla schermata di caricamento e si ritrova nello stesso posto. Prima della 1.20.5 bisogna chiudere il gioco e premere di nuovo Entra.
+- **Chi ha l'ultima versione** si sa sempre: chi spegne lascia un biglietto pubblico con due numeri (turno e copia) accanto alla chiave del server. Se la tua copia è indietro il launcher te lo dice, prima di accendere.
+- **Non si perde niente**: quando arriva una copia più nuova, quella di prima resta nella cartella `staffetta` del server.
+- Un custode ha tutti i comandi e riceve anche le mod: va scelto fra le persone di cui ci si fida, e deve dire di sì. Togliendolo, la chiave e il link cambiano.
+- Non si può dividere un mondo solo fra più computer insieme: ogni blocco dovrebbe aspettare internet, e andrebbe più piano per tutti.
+
 La paginetta del link è in `docs/` (GitHub Pages). L'invito sta dopo il `#`, che il browser non manda a nessun sito.
+
+## Il dottore
+
+Quando il gioco (o un server) cade, `doctor.rs` legge il registro e il rapporto del crash e prova una cura per volta:
+
+1. memoria finita o troppa: la cambia;
+2. una mod che manca o due che non vanno d'accordo: la aggiunge da Modrinth o cambia versione, e solo se non si può la spegne (con quelle che senza non partono);
+3. la stessa mod due volte, o un file di impostazioni rovinato;
+4. la mod da cui è partito l'errore, trovata dal nome o dalla classe scritta nell'errore;
+5. i file di Minecraft, ricontrollati tutti;
+6. la mod arrivata dopo l'ultima volta che funzionava.
+
+Al massimo 8 tentativi, tutti raccontati e annullati se non bastano. Prima di spegnere una mod fa una copia dei mondi, a chi stava già giocando non ne spegne nessuna, e senza internet non tocca niente. Si disattiva in Impostazioni.
 
 ## Segnalazioni
 
@@ -94,7 +123,8 @@ Doppio clic su `pubblica-aggiornamento.bat`: chiede numero di versione e novità
 
 Tutto in `%APPDATA%\NovaCraft` (Windows) o `~/Library/Application Support/NovaCraft` (Mac):
 
-- `launcher.json`: impostazioni e isole;
+- `launcher.json`: impostazioni e isole; `impostazioni-comuni.json`: lingua, comandi e volume in comune;
+- `isole\`: il terreno di ogni isola, se l'hai costruito o preso da un mondo;
 - `versions`, `libraries`, `assets`, `runtimes`: file di gioco in comune;
 - `instances\`: una cartella per ogni isola (quella principale usa la cartella base);
 - `servers\`: una cartella per ogni server, con mondo e copie; `servers.json` l'elenco e chi può entrare; `server-files` i programmi in comune;
@@ -106,14 +136,17 @@ Tutto in `%APPDATA%\NovaCraft` (Windows) o `~/Library/Application Support/NovaCr
 
 | Dove | Cosa |
 | --- | --- |
-| `src/js/world/` | generatore delle isole, motore 3D, personaggio, cielo |
+| `src/js/world/` | generatore delle isole, motore 3D, personaggio, cielo; `blocks.js` (i blocchi di Minecraft), `lands.js` (isole costruite o prese da un mondo) |
 | `src/js/views/` | le schermate |
 | `src/js/scene.js` | decide quando disegnare (e quando no) |
 | `src-tauri/src/store.rs` | impostazioni e isole |
 | `src-tauri/src/update.rs` | aggiornamenti automatici |
 | `src-tauri/src/minecraft/session.rs` | la partita: avvio, log, chiusura, ore giocate |
+| `src-tauri/src/minecraft/doctor.rs` | aggiusta da solo i crash; `needs.rs` legge che cosa vogliono le mod |
+| `src-tauri/src/minecraft/anvil.rs` | legge i mondi: dov'è casa, il pezzo per l'isola, la mappa |
+| `src-tauri/src/copies.rs` | le copie a pezzi, di mondi e server |
 | `src-tauri/src/minecraft/install.rs` | controllo e download dei file |
 | `src-tauri/src/minecraft/loader.rs` | i caricatori di mod: `fabric.rs` (con Quilt) e `forge.rs` (con NeoForge) |
-| `src-tauri/src/server/` | i server: `software.rs` (i programmi), `setup.rs` (preset, mod, copie), `run.rs` (accensione e registro), `link.rs` e `visit.rs` (il ponte: chi ospita e chi entra), `invite.rs` (il link) |
+| `src-tauri/src/server/` | i server: `software.rs` (i programmi), `setup.rs` (preset, mod, copie), `run.rs` (accensione e registro), `link.rs` e `visit.rs` (il ponte: chi ospita e chi entra), `invite.rs` (il link), `relay.rs` (la staffetta) |
 | `src-tauri/src/report.rs` | le segnalazioni: cosa parte e cosa si toglie prima |
 | `docs/` | la pagina che si apre col link di invito |

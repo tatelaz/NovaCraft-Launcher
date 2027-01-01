@@ -1,5 +1,7 @@
+pub mod anvil;
 pub mod assets;
 pub mod content;
+pub mod doctor;
 pub mod downloader;
 pub mod fabric;
 pub mod forge;
@@ -13,6 +15,7 @@ pub mod modpack;
 pub mod modrinth;
 pub mod natives;
 pub mod needs;
+pub mod options;
 #[cfg(test)]
 mod prova;
 pub mod session;

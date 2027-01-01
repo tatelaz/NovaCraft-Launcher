@@ -15,7 +15,9 @@ use tauri::{Emitter, Manager};
 use super::link::Net;
 use super::store::{Server, ServerStore};
 use super::wire::{Card, Need};
-use super::{names, setup, skins, software};
+use super::relay::{self, How, Relays};
+use super::{invite, names, setup, skins, software};
+use crate::minecraft::doctor::{self, Cure, Next};
 use crate::minecraft::downloader::{Progress, Reporter, Tracker};
 use crate::minecraft::session::{decode, explain, lock, LogBuffer, LogPage, Session, CANCELLED};
 use crate::minecraft::{content, modrinth};
@@ -57,6 +59,10 @@ pub struct Live {
     pub problems: Vec<String>,
     /// Perché si è spento da solo, se è andata male.
     pub error: Option<String>,
+    /// Che cosa ho aggiustato per farlo accendere.
+    pub fixes: Vec<String>,
+    /// Sta passando a un amico: il suo nome.
+    pub passing: String,
     #[serde(skip)]
     pub port: u16,
 }
@@ -73,7 +79,10 @@ pub struct Servers {
     stopping: AtomicBool,
     /// Le mod che servono a chi entra.
     needs: Mutex<Vec<Need>>,
+    /// Gli aggiustamenti fatti da quando si è premuto Accendi.
+    cure: Mutex<Cure>,
     pub net: Net,
+    pub relays: Relays,
 }
 
 impl Servers {
@@ -88,7 +97,9 @@ impl Servers {
             child: Mutex::default(),
             stopping: AtomicBool::new(false),
             needs: Mutex::default(),
+            cure: Mutex::default(),
             net: Net::default(),
+            relays: Relays::default(),
         }
     }
 
@@ -178,6 +189,8 @@ impl Servers {
             pack: server.pack.clone(),
             players: self.live().players,
             max_players: server.rules.max_players,
+            link: server.relay.as_ref().and_then(|_| invite::of(server, host).ok()).map(|i| i.code()),
+            keeper: false,
         }
     }
 }
@@ -224,7 +237,7 @@ pub fn own_name(app: &tauri::AppHandle, id: &str) -> Result<(), String> {
 }
 
 /// Accende un server: prepara tutto, lo avvia e resta a guardarlo.
-pub async fn start(app: tauri::AppHandle, id: String) -> Result<(), String> {
+pub async fn start(app: tauri::AppHandle, id: String, how: How) -> Result<(), String> {
     let servers = app.state::<Servers>();
     let server = servers.server(&id)?;
     if !servers.store().eula {
@@ -241,7 +254,23 @@ pub async fn start(app: tauri::AppHandle, id: String) -> Result<(), String> {
         }
         *live = Live { status: "preparing", id: id.clone(), pregen: -1, ..Live::default() };
     }
+    *lock(&servers.cure) = Cure::default();
     servers.change(&app, |_| {});
+    // Se può passare di mano: la mia copia è l'ultima? E non lo sta già tenendo un altro?
+    if let Err(e) = relay::take_turn(&app, &id, how).await {
+        servers.change(&app, |l| *l = Live { status: "off", id, pregen: -1, ..Live::default() });
+        return Err(e);
+    }
+    let server = servers.server(&server.id)?;
+    get_ready(app.clone(), server).await
+}
+
+/// Prepara e avvia: la prima volta, e di nuovo dopo ogni aggiustamento.
+async fn get_ready(app: tauri::AppHandle, server: Server) -> Result<(), String> {
+    let servers = app.state::<Servers>();
+    let id = server.id.clone();
+    let fixes = lock(&servers.cure).said.clone();
+    servers.change(&app, |l| *l = Live { status: "preparing", id: id.clone(), pregen: -1, fixes, ..Live::default() });
     *lock(&servers.progress) = Progress { phase: "check", ..Default::default() };
     *lock(&servers.log) = LogBuffer::default();
 
@@ -263,6 +292,7 @@ async fn prepare(app: &tauri::AppHandle, server: Server, tracker: &Arc<Tracker>)
     let servers = app.state::<Servers>();
     let ready = software::prepare(&server, tracker).await?;
     tracker.phase("finish");
+    follow_island(app, &server).await;
     let (addons, problems) = setup::sync_addons(&server).await;
     let server = {
         let mut store = servers.store();
@@ -280,6 +310,18 @@ async fn prepare(app: &tauri::AppHandle, server: Server, tracker: &Arc<Tracker>)
     let host = app.state::<Session>().store().settings.username.clone();
     setup::write_config(&server, port, &host)?;
     launch(app, &server, ready, port, problems)
+}
+
+/// Un server nato da un'isola ne segue gli aggiornamenti: se no, entrando, le mod
+/// vecchie del server finirebbero accanto a quelle nuove dell'isola.
+async fn follow_island(app: &tauri::AppHandle, server: &Server) {
+    let island = app.state::<Session>().profile(&server.island).ok().filter(|p| !p.hidden && p.invite.is_empty()); // non quella nata per il server di un amico
+    let Some(island) = island.filter(|p| p.version == server.version && p.loader == server.software().client_loader().id() && p.is_modded()) else { return };
+    let (from, to) = (island.game_dir(), server.path());
+    let done = tauri::async_runtime::spawn_blocking(move || setup::catch_up(&from, &to)).await.unwrap_or_default();
+    if !done.is_empty() {
+        app.state::<Servers>().note(format!("Aggiornate come nell'isola {}: {}", island.name, done.join(", ")));
+    }
 }
 
 fn launch(
@@ -401,6 +443,8 @@ fn read_log<R: Read + Send + 'static>(app: tauri::AppHandle, stream: R, err: boo
             }
             if let Some(event) = understand(&line) {
                 react(&app, event);
+            } else if line.contains("Saved the game") || line.contains("Saved the world") {
+                servers.relays.world_saved();
             }
             lock(&servers.log).push(err, line);
         }
@@ -421,7 +465,19 @@ fn react(app: &tauri::AppHandle, event: Event) {
             });
             let handle = app.clone();
             tauri::async_runtime::spawn(async move { super::link::host(handle).await });
+            if let Ok(server) = servers.server(&servers.live().id) {
+                for command in setup::rule_commands(&server) {
+                    let _ = servers.command(&command);
+                }
+            }
             pregenerate(&servers);
+            // La prima copia per i custodi parte subito, le altre ogni tanto (`watch`).
+            let (handle, id) = (app.clone(), servers.live().id);
+            thread::spawn(move || {
+                if let Err(e) = relay::snapshot(&handle, &id) {
+                    eprintln!("[NovaCraft] copia per i custodi: {}", e);
+                }
+            });
         }
         Event::Joined(name) => {
             let name = name.to_string();
@@ -496,6 +552,8 @@ fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<
     let mut empty_since = Instant::now();
     let mut asked_to_stop: Option<Instant> = None;
     let mut played = false;
+    let mut last_copy = Instant::now();
+    let copying = Arc::new(AtomicBool::new(false));
 
     let code = loop {
         thread::sleep(Duration::from_millis(400));
@@ -515,6 +573,17 @@ fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<
         if someone || live.status != "on" {
             empty_since = Instant::now();
             played |= someone;
+        }
+        // Una copia ogni tanto per chi potrebbe prendere il testimone, mentre qualcuno gioca.
+        if someone && live.status == "on" && last_copy.elapsed() > relay::EVERY && !copying.swap(true, Ordering::Relaxed) {
+            last_copy = Instant::now();
+            let (app, id, copying) = (app.clone(), server.id.clone(), copying.clone());
+            thread::spawn(move || {
+                if let Err(e) = relay::snapshot(&app, &id) {
+                    eprintln!("[NovaCraft] copia per i custodi: {}", e);
+                }
+                copying.store(false, Ordering::Relaxed);
+            });
         }
         let options = servers.server(&server.id).map(|s| s.options).unwrap_or_default();
         // Preparare il terreno è un lavoro: finché dura, non è "vuoto".
@@ -540,8 +609,20 @@ fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<
     *lock(&servers.stdin) = None;
     *lock(&servers.child) = None;
     servers.net.stop_hosting();
+    // Lo tengo ancora un attimo in "si sta spegnendo": arriva l'ultima copia a chi serve.
+    relay::after_stop(&app, &server.id);
 
     let wanted = servers.stopping.load(Ordering::Relaxed);
+    if !wanted && code != Some(0) && servers.live().status == "starting" && mend(&app, &server) {
+        return; // è già ripartito, e ha chi lo guarda
+    }
+    let fixes = {
+        let mut cure = std::mem::take(&mut *lock(&servers.cure));
+        if !wanted && code != Some(0) {
+            cure.take_back(&server.path());
+        }
+        cure.said
+    };
     let error = (!wanted && code != Some(0)).then(|| {
         let log = lock(&servers.log);
         let tail: Vec<&str> = log.tail(400).iter().map(|l| l.text.as_str()).collect();
@@ -555,13 +636,80 @@ fn watch(app: tauri::AppHandle, server: Server, readers: Vec<thread::JoinHandle<
             make_backup(&servers, &s.id);
         }
     }
-    servers.change(&app, |l| *l = Live { status: "off", id: server.id.clone(), pregen: -1, error, ..Live::default() });
+    servers.change(&app, |l| *l = Live { status: "off", id: server.id.clone(), pregen: -1, error, fixes, ..Live::default() });
 
     // Finestra chiusa e nessun gioco aperto: il launcher era rimasto acceso solo per il server.
     super::tray::hide(&app);
     if app.get_webview_window("main").is_none() && !app.state::<Session>().is_running() {
         app.exit(0);
     }
+}
+
+/// Non si è acceso: chiama il dottore e, se ha trovato qualcosa da fare, riprova.
+fn mend(app: &tauri::AppHandle, server: &Server) -> bool {
+    let servers = app.state::<Servers>();
+    let loader = server.software().client_loader();
+    if loader == crate::minecraft::loader::Loader::Vanilla || !app.state::<Session>().store().settings.auto_fix {
+        return false;
+    }
+    let mut cure = lock(&servers.cure).clone();
+    let dir = server.path();
+    let ram_mb = match server.ram_mb {
+        0 => software::auto_ram_mb(utils::system_ram_mb(), server.software(), modrinth::count_enabled_mods(&dir)),
+        n => n,
+    };
+    let case = doctor::Case {
+        dir: &dir,
+        loader,
+        version: &server.version,
+        log: lock(&servers.log).tail(2000).iter().map(|l| l.text.clone()).collect(),
+        report: newest_report(&dir, servers.live().since),
+        playing: false,
+        server: true,
+        ram_mb,
+        system_ram_mb: utils::system_ram_mb(),
+        pinned: !server.loader_version.is_empty(),
+    };
+    let next = tauri::async_runtime::block_on(async {
+        tokio::select! {
+            next = doctor::treat(&case, &mut cure) => next,
+            _ = servers.cancel.notified() => None,
+        }
+    });
+    let removed = cure.removed;
+    *lock(&servers.cure) = cure;
+    let Some(next) = next else { return false };
+    if removed && dir.join(setup::WORLD).is_dir() {
+        // Senza una mod il mondo perderebbe i suoi blocchi: se non si può copiare, non si rischia.
+        if let Err(e) = setup::backup(server, &now_ms().to_string()) {
+            servers.note(e);
+            return false;
+        }
+    }
+    let server = {
+        let mut store = servers.store();
+        let Ok(s) = store.get_mut(&server.id) else { return false };
+        match next {
+            Next::Ram(mb) => s.ram_mb = mb,
+            Next::Unpin => s.loader_version.clear(),
+            Next::Again | Next::Repair => {}
+        }
+        let copy = s.clone();
+        let _ = store.save();
+        copy
+    };
+    tauri::async_runtime::block_on(get_ready(app.clone(), server)).is_ok()
+}
+
+/// Il rapporto che il server ha scritto cadendo, se ne ha scritto uno.
+fn newest_report(dir: &std::path::Path, since: u64) -> Option<String> {
+    let newest = std::fs::read_dir(dir.join("crash-reports"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((utils::modified_ms(&e.metadata().ok()?), e.path())))
+        .filter(|(t, _)| *t >= since)
+        .max_by_key(|(t, _)| *t)?;
+    std::fs::read(newest.1).ok().map(|d| decode(&d))
 }
 
 /// Perché si è spento da solo, in parole semplici.
@@ -576,7 +724,7 @@ fn why(lines: &[&str]) -> String {
     if has("downgrade") || has("Server attempted to load chunk saved with newer version") {
         return "Il mondo è di una versione di Minecraft più nuova di quella del server.".into();
     }
-    match explain(lines.iter().copied()) {
+    match explain(lines.iter().copied(), false) {
         ("memory", _) => "È finita la memoria: dagliene di più nelle opzioni del server.".into(),
         ("missing-mod", d) => format!("Manca una mod: {}", d),
         ("wrong-version", d) => format!("Due mod vogliono versioni diverse: {}", d),

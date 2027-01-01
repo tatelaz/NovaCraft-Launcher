@@ -1,6 +1,6 @@
 [package]
 name = "novacraft-launcher"
-version = "1.0.5"
+version = "1.1.0"
 description = "NovaCraft Launcher - ogni profilo è un'isola"
 authors = ["NovaCraft Team"]
 edition = "2021"
@@ -34,16 +34,18 @@ base64 = "0.22"
 sha2 = "0.10"
 getrandom = "0.3"
 bytes = "1"
+blake3 = "1.8"
 png = "0.18"
 # Il collegamento diretto fra chi ospita un server e i suoi amici.
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Wdk_System_SystemServices"] }
 
-# Eseguibile piccolo e veloce: conta sia per il download sia per la memoria usata.
+# Eseguibile piccolo, ma che si prepari in fretta: con lto = true e un solo blocco
+# pesava 2,6 MB in meno e ci metteva il triplo (4 minuti invece di 1 e mezzo).
 [profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
+opt-level = "z"
+lto = "thin"
+codegen-units = 16
 strip = true

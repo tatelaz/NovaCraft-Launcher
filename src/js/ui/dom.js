@@ -148,12 +148,6 @@ export function confirm(title, text, yes, { danger = false } = {}) {
 
 // ---------- Testi ----------
 
-/** Data e ora locali per i nomi di file: 2026-12-27_21-05. */
-export function stamp(d = new Date()) {
-  const two = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}`;
-}
-
 const nf = new Intl.NumberFormat('it-IT');
 const nf1 = new Intl.NumberFormat('it-IT', { maximumFractionDigits: 1 });
 

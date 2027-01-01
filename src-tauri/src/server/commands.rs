@@ -12,7 +12,8 @@ use super::setup::{self, Backup};
 use super::store::{Server, ServerStore, Software};
 use super::visit::{self, VisitState, Visits};
 use super::wire::Card;
-use super::{link, names, software};
+use super::relay::{self, How, Shown};
+use super::{invite, names, software};
 use crate::files;
 use crate::minecraft::downloader::Progress;
 use crate::minecraft::session::{self, lock, LogPage, Session};
@@ -36,6 +37,10 @@ pub struct ServerBoot {
     visit: VisitState,
     /// Un invito aperto dal browser, da mostrare appena possibile.
     opened: Option<String>,
+    /// I server che possono passare di mano: chi li ha adesso.
+    relays: HashMap<String, Shown>,
+    /// La chiave di questo launcher, per riconoscersi fra i custodi.
+    me: String,
 }
 
 #[tauri::command]
@@ -47,6 +52,8 @@ pub fn server_boot(servers: State<'_, Servers>, visits: State<'_, Visits>) -> Se
         options: Software::ALL.iter().map(|s| (s.id(), setup::possible_options(*s))).collect(),
         visit: visits.state(),
         opened: lock(&visits.opened).take(),
+        relays: servers.relays.shown(),
+        me: relay::me().unwrap_or_default(),
     }
 }
 
@@ -226,7 +233,14 @@ pub fn server_update(servers: State<'_, Servers>, id: String, patch: Value) -> R
         }
     }
     let mut store = servers.store();
-    let server = store.update(&id, patch)?;
+    store.update(&id, patch)?;
+    let server = store.get_mut(&id)?;
+    // Le regole nuove valgono anche per gli altri a cui è affidato: arrivano come una copia.
+    // Solo se la nostra è l'ultima, però: se no sembrerebbe più nuova di quella vera.
+    if let Some(r) = server.relay.as_mut().filter(|r| r.is_latest_here()) {
+        r.step += 1;
+    }
+    let server = server.clone();
     store.save()?;
     Ok(server)
 }
@@ -274,8 +288,29 @@ pub fn server_restore(servers: State<'_, Servers>, removed: Removed) -> Res<()> 
 // ---------- Accendere e spegnere ----------
 
 #[tauri::command]
-pub async fn server_start(app: tauri::AppHandle, id: String) -> Res<()> {
-    run::start(app, id).await
+pub async fn server_start(app: tauri::AppHandle, id: String, anyway: Option<bool>) -> Res<()> {
+    run::start(app, id, if anyway.unwrap_or(false) { How::Anyway } else { How::Check }).await
+}
+
+// ---------- La staffetta ----------
+
+/// Affida il server a un amico, o smette.
+#[tauri::command]
+pub async fn server_keeper(app: tauri::AppHandle, id: String, key: String, on: bool) -> Res<Server> {
+    relay::set_keeper(&app, &id, &key, on)
+}
+
+/// Passa il server acceso a un custode, con tutti dentro.
+#[tauri::command]
+pub async fn server_pass(app: tauri::AppHandle, id: String, key: String) -> Res<()> {
+    relay::pass(&app, &id, &key).await
+}
+
+/// Accetta di tenere la copia del server di un amico.
+#[tauri::command]
+pub async fn relay_accept(app: tauri::AppHandle, text: String) -> Res<Server> {
+    let invite = Invite::parse(&text)?;
+    relay::accept(&app, &invite.host_key, invite.token).await
 }
 
 #[tauri::command]
@@ -303,18 +338,8 @@ pub fn server_log(servers: State<'_, Servers>, since: u64) -> LogPage {
 
 #[tauri::command]
 pub fn server_link(session: State<'_, Session>, servers: State<'_, Servers>, id: String) -> Res<String> {
-    let server = servers.server(&id)?;
     let host = session.store().settings.username.clone();
-    let invite = Invite {
-        host_key: link::public_key()?,
-        token: server.token_bytes(),
-        biome: server.biome,
-        seed: server.seed,
-        version: server.version,
-        host,
-        name: server.name,
-    };
-    Ok(invite.link())
+    Ok(invite::of(&servers.server(&id)?, &host)?.link())
 }
 
 /// Rifà il link: quello vecchio smette di funzionare per chi non è già amico… e per tutti.
@@ -334,8 +359,11 @@ pub fn server_answer(servers: State<'_, Servers>, key: String, yes: bool) {
 }
 
 #[tauri::command]
-pub fn server_forget_friend(servers: State<'_, Servers>, id: String, key: String) -> Res<Server> {
+pub async fn server_forget_friend(app: tauri::AppHandle, servers: State<'_, Servers>, id: String, key: String) -> Res<Server> {
     servers.net.send_away(&key);
+    if servers.server(&id)?.relay.is_some_and(|r| r.trusts(&key)) {
+        relay::set_keeper(&app, &id, &key, false)?; // non può nemmeno più ospitarlo
+    }
     let mut store = servers.store();
     let server = store.get_mut(&id)?;
     server.friends.retain(|f| f.key != key);

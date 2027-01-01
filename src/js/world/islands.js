@@ -2,9 +2,10 @@
 // Qui si decide DOVE va ogni blocco; il disegno vero è in engine.js.
 // Tutto è procedurale (nessuna immagine), e lo stesso seme dà sempre la stessa isola.
 
-export const N = 17; // lato della griglia
+export const N = 17; // lato dell'isola appena nata
 export const H = 26; // altezza della griglia
-const GROUND = 11; // quota del terreno
+export const GROUND = 11; // quota del terreno
+export const MAX_GROW = 14; // di quanti blocchi per lato si può allargare
 const MID = (N - 1) / 2;
 
 /** I mondi disponibili. `hue` colora tutta l'interfaccia quando l'isola è attiva. */
@@ -38,14 +39,14 @@ export function hashString(s) {
   return h >>> 0;
 }
 
-function hash2(x, z, seed) {
+export function hash2(x, z, seed) {
   let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(seed | 0, 1274126177);
   h = Math.imul(h ^ (h >>> 13), 1103515245);
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
 /** Rumore morbido 0..1. */
-function noise(x, z, seed) {
+export function noise(x, z, seed) {
   const xi = Math.floor(x);
   const zi = Math.floor(z);
   const fx = x - xi;
@@ -179,31 +180,59 @@ const MATS = [
 export const MATERIALS = MATS;
 const M = Object.fromEntries(MATS.map((m, i) => [m ? m.id : 'air', i]));
 
+/** Le tecniche per dipingere, per chi aggiunge materiali (blocks.js). */
+export const PAINT = { hex, shade, speckle, twoTone, capped, log, planks, bricks, glowing };
+
+/** Il numero di un materiale; se è nuovo lo si aggiunge. */
+export function materialId(id, make) {
+  if (M[id] === undefined) {
+    M[id] = MATS.length;
+    MATS.push({ id, ...make() });
+  }
+  return M[id];
+}
+
 // ---------- Costruttore ----------
 
+// Le ricette ragionano sempre sul quadrato di partenza (da 0 a 16). Se l'isola è
+// stata allargata di `grow`, intorno c'è altra terra e le coordinate vanno anche
+// sotto zero: così il centro resta uguale a prima, e i ruscelli arrivano al nuovo bordo.
 class Builder {
-  constructor(seed) {
+  constructor(seed, grow = 0) {
     this.seed = seed;
     this.rnd = rng(seed);
-    this.grid = new Uint8Array(N * N * H);
+    this.grow = grow;
+    this.n = N + grow * 2;
+    this.grid = new Uint16Array(this.n * this.n * H);
     this.boxes = []; // oggetti più piccoli di un blocco
-    this.top = new Int8Array(N * N).fill(-1); // quota del terreno per colonna
+    this.top = new Int8Array(this.n * this.n).fill(-1); // quota del terreno per colonna
   }
   inside(x, y, z) {
-    return x >= 0 && z >= 0 && y >= 0 && x < N && z < N && y < H;
+    const { grow: g } = this;
+    return x >= -g && z >= -g && y >= 0 && x < N + g && z < N + g && y < H;
+  }
+  at(x, y, z) {
+    return x + this.grow + (z + this.grow) * this.n + y * this.n * this.n;
   }
   get(x, y, z) {
-    return this.inside(x, y, z) ? this.grid[x + z * N + y * N * N] : 0;
+    return this.inside(x, y, z) ? this.grid[this.at(x, y, z)] : 0;
   }
   set(x, y, z, mat) {
-    if (this.inside(x, y, z)) this.grid[x + z * N + y * N * N] = M[mat];
+    if (this.inside(x, y, z)) this.grid[this.at(x, y, z)] = M[mat];
+  }
+  setHeight(x, z, h) {
+    this.top[this.at(x, 0, z)] = h;
+  }
+  /** Tutte le colonne, anche quelle della terra aggiunta. */
+  columns(visit) {
+    for (let x = -this.grow; x < N + this.grow; x++) for (let z = -this.grow; z < N + this.grow; z++) visit(x, z);
   }
   /** Mette il blocco solo se c'è aria. */
   add(x, y, z, mat) {
     if (!this.get(x, y, z)) this.set(x, y, z, mat);
   }
   height(x, z) {
-    return x >= 0 && z >= 0 && x < N && z < N ? this.top[x + z * N] : -1;
+    return this.inside(x, 0, z) ? this.top[this.at(x, 0, z)] : -1;
   }
   box(x0, y0, z0, x1, y1, z1, mat) {
     this.boxes.push([x0, y0, z0, x1, y1, z1, M[mat]]);
@@ -211,26 +240,27 @@ class Builder {
 
   /** Il corpo dell'isola: un cono rovesciato di roccia con sopra il terreno. */
   terrain({ radius = 7, top, under, rock, deep, hill = 2.4, depth = 7.5, flat = 0 }) {
-    for (let x = 0; x < N; x++) {
-      for (let z = 0; z < N; z++) {
-        const dx = x - MID;
-        const dz = z - MID;
-        const wobble = (noise(x * 0.42, z * 0.42, this.seed) - 0.5) * 2.4;
-        const d = Math.hypot(dx, dz) + wobble;
-        if (d > radius) continue;
-        // La collina sta dietro (lontano dalla telecamera), davanti resta spazio per il giocatore.
-        const back = Math.max(0, -(dx + dz) / (radius * 1.5));
-        const bump = noise(x * 0.3 + 9, z * 0.3 + 4, this.seed + 7);
-        const h = GROUND + Math.round(Math.max(0, back * hill + (bump - 0.55) * 1.6) * (1 - flat));
-        const edge = Math.max(0, 1 - Math.max(0, d) / radius);
-        const low = Math.round(GROUND - 1 - Math.pow(edge, 0.75) * depth - hash2(x, z, this.seed + 3) * 1.8);
-        for (let y = Math.max(0, low); y <= h; y++) {
-          const below = h - y;
-          this.set(x, y, z, below === 0 ? top : below <= 1 ? under : below <= 4 ? rock : deep);
-        }
-        this.top[x + z * N] = h;
+    this.topMat = top;
+    const wide = radius + this.grow;
+    const tall = depth + Math.min(2.2, this.grow * 0.35);
+    this.columns((x, z) => {
+      const dx = x - MID;
+      const dz = z - MID;
+      const wobble = (noise(x * 0.42, z * 0.42, this.seed) - 0.5) * 2.4;
+      const d = Math.hypot(dx, dz) + wobble;
+      if (d > wide) return;
+      // La collina sta dietro (lontano dalla telecamera), davanti resta spazio per il giocatore.
+      const back = Math.min(1.15, Math.max(0, -(dx + dz) / (radius * 1.5)));
+      const bump = noise(x * 0.3 + 9, z * 0.3 + 4, this.seed + 7);
+      const h = GROUND + Math.round(Math.max(0, back * hill + (bump - 0.55) * 1.6) * (1 - flat));
+      const edge = Math.max(0, 1 - Math.max(0, d) / wide);
+      const low = Math.round(GROUND - 1 - Math.pow(edge, 0.75) * tall - hash2(x, z, this.seed + 3) * 1.8);
+      for (let y = Math.max(0, low); y <= h; y++) {
+        const below = h - y;
+        this.set(x, y, z, below === 0 ? top : below <= 1 ? under : below <= 4 ? rock : deep);
       }
-    }
+      this.setHeight(x, z, h);
+    });
   }
 
   /** Spiana una zona rettangolare alla quota y. */
@@ -241,25 +271,23 @@ class Builder {
         for (let k = y + 1; k < H; k++) this.set(x, k, z, 'air');
         for (let k = y; k > y - 3; k--) this.add(x, k, z, mat);
         this.set(x, y, z, mat);
-        this.top[x + z * N] = y;
+        this.setHeight(x, z, y);
       }
     }
   }
 
   /** Laghetto; se tocca il bordo, l'acqua cade nel vuoto. */
   pond(cx, cz, r, fluid, bed, fall) {
-    for (let x = 0; x < N; x++) {
-      for (let z = 0; z < N; z++) {
-        const h = this.height(x, z);
-        if (h < 0) continue;
-        const d = Math.hypot(x - cx, z - cz) + (hash2(x, z, this.seed + 21) - 0.5) * 0.9;
-        if (d > r) continue;
-        for (let y = GROUND; y <= h; y++) this.set(x, y, z, 'air');
-        this.set(x, GROUND, z, fluid);
-        this.set(x, GROUND - 1, z, bed);
-        this.top[x + z * N] = GROUND;
-      }
-    }
+    this.columns((x, z) => {
+      const h = this.height(x, z);
+      if (h < 0) return;
+      const d = Math.hypot(x - cx, z - cz) + (hash2(x, z, this.seed + 21) - 0.5) * 0.9;
+      if (d > r) return;
+      for (let y = GROUND; y <= h; y++) this.set(x, y, z, 'air');
+      this.set(x, GROUND, z, fluid);
+      this.set(x, GROUND - 1, z, bed);
+      this.setHeight(x, z, GROUND);
+    });
     if (fall) {
       // Cerca il bordo più vicino al laghetto, verso la telecamera.
       const [sx, sz] = fall;
@@ -269,7 +297,7 @@ class Builder {
         for (let y = GROUND; y <= this.height(x, z); y++) this.set(x, y, z, 'air');
         this.set(x, GROUND, z, fluid);
         this.set(x, GROUND - 1, z, bed);
-        this.top[x + z * N] = GROUND;
+        this.setHeight(x, z, GROUND);
         x += sx;
         z += sz;
       }
@@ -333,9 +361,10 @@ class Builder {
 
   /** Sparge piccoli oggetti sulle colonne libere, lontano dal giocatore. */
   scatter(count, place, on) {
-    for (let i = 0, tries = 0; i < count && tries < 200; tries++) {
-      const x = Math.floor(this.rnd() * N);
-      const z = Math.floor(this.rnd() * N);
+    const room = (this.n * this.n) / (N * N); // più terra, più cose
+    for (let i = 0, tries = 0; i < count * room && tries < 200 * room; tries++) {
+      const x = Math.floor(this.rnd() * this.n) - this.grow;
+      const z = Math.floor(this.rnd() * this.n) - this.grow;
       const h = this.height(x, z);
       if (h < 0 || this.get(x, h + 1, z)) continue;
       if (on && !on.includes(MATS[this.get(x, h, z)]?.id)) continue;
@@ -397,6 +426,7 @@ const RECIPES = {
     if (b.rnd() < 0.7) b.tree(11, 2, 'oaklog', 'leaves', 4);
     for (const [x, z] of [[6, 8], [6, 9], [7, 9], [7, 10], [8, 10]]) if (b.height(x, z) >= 0) b.level(x, z, x, z, GROUND, 'path');
     b.lamppost(9, 8);
+    b.plant = (x, z) => b.tree(x, z, 'oaklog', 'leaves', 4 + Math.floor(b.rnd() * 2));
     b.scatter(7, (x, z) => b.flower(x, z, ['flowerred', 'floweryellow', 'flowerwhite'][Math.floor(b.rnd() * 3)]), ['grass']);
     b.scatter(9, (x, z) => b.tuft(x, z), ['grass']);
   },
@@ -423,6 +453,7 @@ const RECIPES = {
     }
     b.lamppost(8, 9);
     b.lamppost(3, 12);
+    b.plant = (x, z) => b.tree(x, z, 'cherrylog', 'cherryleaves', 4);
     b.scatter(26, (x, z, h) => {
       const ox = x + b.rnd() * 0.6;
       const oz = z + b.rnd() * 0.6;
@@ -450,6 +481,7 @@ const RECIPES = {
       b.box(x + 0.1, y, z + 0.1, x + 0.9, y + tall, z + 0.9, 'cactus');
       b.box(x + 0.35, y + tall, z + 0.35, x + 0.65, y + tall + 0.2, z + 0.65, 'coralpink');
     };
+    b.plant = (x, z) => cactus(x, z, 2 + Math.floor(b.rnd() * 2));
     cactus(12, 6, 3);
     cactus(7, 13, 2);
     cactus(13, 9, 2);
@@ -461,6 +493,7 @@ const RECIPES = {
   snow(b) {
     b.terrain({ top: 'snow', under: 'dirt', rock: 'stone', deep: 'deep', hill: 3.2 });
     b.pond(11.5, 5.5, 2.3, 'ice', 'ice');
+    b.plant = (x, z) => b.spruce(x, z, 5 + Math.floor(b.rnd() * 3));
     b.spruce(3, 9, 7);
     b.spruce(8, 3, 6);
     b.spruce(3, 4, 5);
@@ -507,6 +540,7 @@ const RECIPES = {
       for (const [dx, dz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) b.add(px + dx, t - 1, z + dz, 'palmleaves');
       b.box(px + 0.9, t - 0.5, z + 0.2, px + 1.3, t - 0.05, z + 0.6, 'darkplanks');
     };
+    b.plant = (x, z) => palm(x, z, 5, b.rnd() < 0.5 ? 1 : -1);
     palm(4, 9, 6, 1);
     palm(5, 4, 5, -1);
     // Capanna sulla spiaggia.
@@ -546,6 +580,12 @@ const RECIPES = {
       b.box(x + 0.4, h + 1, z + 0.4, x + 0.6, h + 1 + 0.4 * s, z + 0.6, 'stem');
       b.box(x + 0.2, h + 1 + 0.4 * s, z + 0.2, x + 0.8, h + 1 + 0.7 * s, z + 0.8, cap);
     };
+    b.plant = (x, z) => {
+      const g = b.height(x, z) + 1;
+      for (let k = 0; k < 4; k++) b.set(x, g + k, z, 'stem');
+      const cap = b.rnd() < 0.5 ? 'redcap' : 'browncap';
+      for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) if (Math.abs(dx) + Math.abs(dz) < 4) b.add(x + dx, g + 4, z + dz, cap);
+    };
     b.scatter(5, (x, z, h) => little(x, z, h, 'glowshroom', 1.3), ['mycelium']);
     b.scatter(8, (x, z, h) => little(x, z, h, b.rnd() < 0.5 ? 'redcap' : 'browncap'), ['mycelium']);
     b.pond(3.2, 11, 1.5, 'water', 'dirt', [-1, 0]);
@@ -578,6 +618,7 @@ const RECIPES = {
       }
       b.set(x + 1, g + tall - 1, z, 'glowstone');
     };
+    b.plant = (x, z) => fungus(x, z, 4);
     fungus(8, 3, 5);
     fungus(3, 12, 4);
     b.scatter(8, (x, z) => b.tuft(x, z, 'wart'), ['nylium']);
@@ -604,6 +645,7 @@ const RECIPES = {
       b.box(x + 1.2, y + tall - 1.3, z + 0.2, x + 1.8, y + tall - 0.5, z + 0.8, 'chorusflower');
       b.box(x + 0.12, y + tall, z + 0.12, x + 0.88, y + tall + 0.7, z + 0.88, 'chorusflower');
     };
+    b.plant = (x, z) => chorus(x, z, 3 + Math.floor(b.rnd() * 2));
     chorus(11, 4, 5);
     chorus(3, 11, 4);
     chorus(13, 9, 3);
@@ -613,10 +655,28 @@ const RECIPES = {
   },
 };
 
-/** Genera un'isola. Il risultato contiene solo dati: griglia, oggetti, luci e punto di partenza. */
-export function generateIsland(biome, seed) {
+/** Alberi sulla terra aggiunta: dietro, dove non coprono la vista. */
+function wild(b) {
+  const taken = [];
+  for (let i = 0; i < b.grow * 14 && taken.length < b.grow * 1.6; i++) {
+    const x = Math.floor(b.rnd() * b.n) - b.grow;
+    const z = Math.floor(b.rnd() * b.n) - b.grow;
+    const h = b.height(x, z);
+    const far = Math.hypot(x - MID, z - MID);
+    if (h < 0 || far < 9 || far > 5.5 + b.grow || x + z > 14 || b.get(x, h + 1, z)) continue;
+    if (MATS[b.get(x, h, z)]?.fluid || taken.some(([a, c]) => Math.hypot(a - x, c - z) < 4)) continue;
+    taken.push([x, z]);
+    b.plant?.(x, z);
+  }
+}
+
+/**
+ * Genera un'isola, allargata di `grow` blocchi per lato. Il risultato contiene solo
+ * dati: griglia, oggetti e punto di partenza. Le luci e i posti li aggiunge `finish`.
+ */
+export function rawIsland(biome, seed, grow = 0) {
   const recipe = RECIPES[biome] || RECIPES.plains;
-  const b = new Builder((seed >>> 0) || 1);
+  const b = new Builder((seed >>> 0) || 1, Math.max(0, Math.min(MAX_GROW, grow | 0)));
 
   // Il giocatore sta davanti, sul lato verso la telecamera.
   b.spawn = [11.4, GROUND + 1, 11.4];
@@ -625,39 +685,52 @@ export function generateIsland(biome, seed) {
   const topMat = { plains: 'grass', cherry: 'cherrygrass', desert: 'sand', snow: 'snow', lagoon: 'sand', mushroom: 'mycelium', nether: 'nylium', end: 'endstone' }[biome] || 'grass';
   for (let x = 10; x <= 12; x++) {
     for (let z = 10; z <= 12; z++) {
-      if (b.top[x + z * N] < 0) b.top[x + z * N] = GROUND;
+      if (b.height(x, z) < 0) b.setHeight(x, z, GROUND);
       b.level(x, z, x, z, GROUND, topMat);
       for (let y = GROUND - 1; y > GROUND - 3; y--) b.add(x, y, z, biome === 'end' ? 'endstone' : 'stone');
     }
   }
   b.boxes = b.boxes.filter((k) => Math.hypot((k[0] + k[3]) / 2 - b.spawn[0], (k[2] + k[5]) / 2 - b.spawn[2]) > 1.25 || k[4] - k[1] < 0.1);
+  if (b.grow) wild(b);
 
+  // Da qui in poi le coordinate partono dall'angolo della griglia intera.
+  const g = b.grow;
+  return {
+    biome, seed, n: b.n, h: H, grid: b.grid,
+    boxes: b.boxes.map((k) => [k[0] + g, k[1], k[2] + g, k[3] + g, k[4], k[5] + g, k[6]]),
+    spawn: [b.spawn[0] + g, b.spawn[1], b.spawn[2] + g],
+  };
+}
+
+/** Aggiunge a un'isola ciò che dipende da tutto il resto: le luci e i posti dove stare in piedi. */
+export function finish(raw) {
+  const { n, h, grid, boxes } = raw;
   const lights = [];
-  for (let y = 0; y < H; y++) {
-    for (let z = 0; z < N; z++) {
-      for (let x = 0; x < N; x++) {
-        const m = MATS[b.grid[x + z * N + y * N * N]];
-        if (m?.light) lights.push([x + 0.5, y + 0.5, z + 0.5, m.light, m.id]);
-      }
-    }
+  for (let i = 0; i < grid.length; i++) {
+    const m = grid[i] && MATS[grid[i]];
+    // Un blocco luminoso chiuso fra altri blocchi non illumina niente.
+    if (m?.light) lights.push([(i % n) + 0.5, Math.floor(i / (n * n)) + 0.5, (Math.floor(i / n) % n) + 0.5, m.light, m.id]);
   }
-  for (const k of b.boxes) {
+  for (const k of boxes) {
     const m = MATS[k[6]];
     if (m.light) lights.push([(k[0] + k[3]) / 2, (k[1] + k[4]) / 2, (k[2] + k[5]) / 2, m.light, m.id]);
   }
-
-  return { biome, seed, grid: b.grid, boxes: b.boxes, lights, spawn: b.spawn, ...standing(b) };
+  return { ...raw, lights, ...standing({ n, h, grid, boxes, spawn: raw.spawn }) };
 }
+
+export const generateIsland = (biome, seed, grow) => finish(rawIsland(biome, seed, grow));
 
 /** Dove possono stare in piedi gli amici, e da dove parte il fascio di luce. */
 function standing(b) {
   const [sx, sy, sz] = b.spawn;
+  const { n, h: tall } = b;
+  const corner = (n - N) / 2;
   const free = [];
-  for (let z = 1; z < N - 1; z++) {
-    for (let x = 1; x < N - 1; x++) {
-      let y = H - 1;
-      while (y >= 0 && !b.grid[x + z * N + y * N * N]) y--;
-      if (y < 0 || MATS[b.grid[x + z * N + y * N * N]].fluid) continue;
+  for (let z = 1; z < n - 1; z++) {
+    for (let x = 1; x < n - 1; x++) {
+      let y = tall - 1;
+      while (y >= 0 && !b.grid[x + z * n + y * n * n]) y--;
+      if (y < 0 || MATS[b.grid[x + z * n + y * n * n]].fluid) continue;
       const blocked = b.boxes.some((k) => k[4] - k[1] > 0.7 && k[3] > x - 0.1 && k[0] < x + 1.1 && k[5] > z - 0.1 && k[2] < z + 1.1);
       free.push({ at: [x + 0.5, y + 1, z + 0.5], blocked });
     }
@@ -676,6 +749,6 @@ function standing(b) {
   }
   const beacon = free
     .filter((c) => c.at[1] <= sy + 2)
-    .sort((a, c) => Math.hypot(a.at[0] - 3.5, a.at[2] - 8.5) - Math.hypot(c.at[0] - 3.5, c.at[2] - 8.5))[0]?.at || [8.5, sy, 8.5];
+    .sort((a, c) => Math.hypot(a.at[0] - corner - 3.5, a.at[2] - corner - 8.5) - Math.hypot(c.at[0] - corner - 3.5, c.at[2] - corner - 8.5))[0]?.at || [n / 2, sy, n / 2];
   return { spots, beacon };
 }

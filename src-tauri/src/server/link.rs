@@ -18,7 +18,7 @@ use tokio::net::{TcpStream, UdpSocket};
 
 use super::run::{Knock, Servers};
 use super::store::{random_hex, Friend, Server};
-use super::{names, setup, skins};
+use super::{names, relay, setup, skins};
 use super::wire::{self, Entering, Hello, Refusal, Reply};
 use crate::minecraft::session::{lock, Session};
 use crate::store::{clean_username, now_ms};
@@ -33,11 +33,20 @@ pub const VOICE_PORT: u16 = 24454;
 pub struct Net {
     /// Uno solo per tutto il launcher: serve sia a ospitare sia a entrare.
     endpoint: tokio::sync::Mutex<Option<Endpoint>>,
-    hosting: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    listening: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// La porta che ogni amico ha aperto per il suo gioco.
+    doors: Mutex<HashMap<String, Door>>,
     /// Amici collegati adesso, per poterli salutare se li si toglie.
     guests: Mutex<HashMap<String, Connection>>,
     /// Chi aspetta una risposta alla porta.
     waiting: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
+}
+
+/// Dove aspetta il gioco di un amico, e come fargli sapere che il link è cambiato.
+struct Door {
+    name: String,
+    port: u16,
+    news: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 /// La chiave di questo launcher: è la sua carta d'identità, e non esce mai da qui.
@@ -89,10 +98,32 @@ impl Net {
         }
     }
 
-    pub fn stop_hosting(&self) {
-        if let Some(task) = lock(&self.hosting).take() {
-            task.abort();
+    /// Comincia a rispondere a chi si collega, se non lo si fa già.
+    pub async fn listen(&self, app: &tauri::AppHandle) -> Result<Endpoint, String> {
+        let endpoint = self.endpoint().await?;
+        endpoint.set_alpns(vec![wire::ALPN.to_vec(), relay::ALPN.to_vec()]);
+        let mut task = lock(&self.listening);
+        if task.as_ref().is_none_or(|t| t.inner().is_finished()) {
+            *task = Some(tauri::async_runtime::spawn(listen(app.clone(), endpoint.clone())));
         }
+        Ok(endpoint)
+    }
+
+    /// Dove aspetta il gioco di ogni amico che è dentro.
+    pub fn doors(&self) -> Vec<(String, u16)> {
+        let guests = lock(&self.guests);
+        lock(&self.doors).iter().filter(|(k, _)| guests.contains_key(*k)).map(|(_, d)| (d.name.clone(), d.port)).collect()
+    }
+
+    /// Il link è cambiato: chi è dentro lo deve sapere adesso, non la prossima volta.
+    pub fn announce(&self, link: &str) {
+        for door in lock(&self.doors).values() {
+            let _ = door.news.send(link.to_string());
+        }
+    }
+
+    pub fn stop_hosting(&self) {
+        lock(&self.doors).clear();
         for (_, conn) in lock(&self.guests).drain() {
             conn.close(0u32.into(), b"spento");
         }
@@ -118,35 +149,35 @@ impl Net {
 pub async fn host(app: tauri::AppHandle) {
     let servers = app.state::<Servers>();
     let opened = async {
-        let endpoint = servers.net.endpoint().await?;
-        endpoint.set_alpns(vec![wire::ALPN.to_vec()]);
+        let endpoint = servers.net.listen(&app).await?;
+        // Se può passare di mano ha anche un indirizzo tutto suo, quello del link.
+        if let Some((server, _)) = servers.open() {
+            relay::open_door(&app, &server).await?;
+        }
         tokio::time::timeout(Duration::from_secs(25), endpoint.online()).await.map_err(|_| "Senza internet")?;
-        Ok::<_, String>(endpoint)
+        Ok::<_, String>(())
     }
     .await;
-    let endpoint = match opened {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("[NovaCraft] collegamento: {}", e);
-            return servers.change(&app, |l| l.link = if l.status == "on" { "error" } else { "" });
-        }
-    };
-    if servers.live().status != "on" {
-        return;
+    if let Err(e) = opened {
+        eprintln!("[NovaCraft] collegamento: {}", e);
+        return servers.change(&app, |l| l.link = if l.status == "on" { "error" } else { "" });
     }
-    let handle = app.clone();
-    let task = tauri::async_runtime::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            let app = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(conn) = incoming.await {
-                    let _ = guest(app, conn).await;
-                }
-            });
-        }
-    });
-    *lock(&servers.net.hosting) = Some(task);
-    servers.change(&app, |l| l.link = "ready");
+    servers.change(&app, |l| l.link = if l.status == "on" { "ready" } else { "" });
+}
+
+/// Risponde a chi si collega: amici che vogliono giocare, o custodi di un server condiviso.
+pub async fn listen(app: tauri::AppHandle, endpoint: Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            if conn.alpn() == relay::ALPN {
+                relay::serve(app, conn).await;
+            } else {
+                let _ = guest(app, conn).await;
+            }
+        });
+    }
 }
 
 /// Dopo un "no", per un po' non si può richiedere.
@@ -234,7 +265,9 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
         return refuse(&mut tx, why).await;
     }
     let skins = if hello.peek { Vec::new() } else { skins::for_guest(&server, &host_name, &name).await };
-    wire::send(&mut tx, &Reply::Welcome { card: Box::new(servers.card(&server, &host_name)), skins }).await?;
+    let mut card = servers.card(&server, &host_name);
+    card.keeper = server.relay.as_ref().is_some_and(|r| r.trusts(&key));
+    wire::send(&mut tx, &Reply::Welcome { card: Box::new(card), skins }).await?;
     if hello.peek {
         let _ = tx.finish();
         let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
@@ -245,9 +278,24 @@ async fn guest(app: tauri::AppHandle, conn: Connection) -> Result<(), String> {
     remember(&servers, &server.id, &key, &name, true, same_person, hello.custom && hello.skin.is_some());
     lock(&servers.net.guests).insert(key.clone(), conn.clone());
     let voice = tauri::async_runtime::spawn(voice_to_server(conn.clone(), VOICE_PORT));
-    while let Ok((tx, rx)) = conn.accept_bi().await {
+    while let Ok((mut tx, rx)) = conn.accept_bi().await {
         let (dir, name, needs) = (server.path(), name.clone(), servers.needs());
-        tauri::async_runtime::spawn(async move { channel(tx, rx, port, &name, &dir, &needs).await });
+        let (app, key) = (app.clone(), key.clone());
+        // Mentre passa di mano il gioco bussa di nuovo: qui non deve più entrare.
+        if servers.relays.is_moving() {
+            let _ = tx.reset(1u32.into()); // non è un no: chi sta di là lo tiene in attesa
+            continue;
+        }
+        tauri::async_runtime::spawn(async move {
+            let Ok(Some((port, mut tx))) = channel(tx, rx, port, &name, &dir, &needs).await else { return };
+            let (news, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+            lock(&app.state::<Servers>().net.doors).insert(key, Door { name, port, news });
+            while let Some(link) = inbox.recv().await {
+                if wire::send(&mut tx, &link).await.is_err() {
+                    return;
+                }
+            }
+        });
     }
     voice.abort();
     // Se nel frattempo è rientrato, in elenco c'è già il collegamento nuovo.
@@ -301,13 +349,14 @@ async fn channel(
     name: &str,
     dir: &std::path::Path,
     needs: &[wire::Need],
-) -> Result<(), String> {
+) -> Result<Option<(u16, SendStream)>, String> {
     let err = |e: std::io::Error| e.to_string();
     match rx.read_u8().await.map_err(err)? {
         wire::GAME => {
             let _here = Playing::start();
-            play_through(tx, rx, port, name).await
+            play_through(tx, rx, port, name).await.map(|_| None)
         }
+        wire::DOOR => rx.read_u16().await.map(|port| Some((port, tx))).map_err(err),
         wire::FILE => {
             let mut sha1 = [0; 40];
             rx.read_exact(&mut sha1).await.map_err(|e| e.to_string())?;
@@ -318,7 +367,7 @@ async fn channel(
             let path = ["mods", setup::CLIENT_MODS].iter().map(|f| dir.join(f).join(&file)).find(|p| p.is_file());
             let mut data = tokio::fs::File::open(path.ok_or("file sparito")?).await.map_err(err)?;
             tokio::io::copy(&mut data, &mut tx).await.map_err(err)?;
-            tx.finish().map_err(|e| e.to_string())
+            tx.finish().map(|_| None).map_err(|e| e.to_string())
         }
         _ => Err("canale sconosciuto".into()),
     }
@@ -444,7 +493,8 @@ mod tests {
             // L'amico: la porta del gioco e quella della voce sul suo computer.
             let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let door_at = door.local_addr().unwrap();
-            tokio::spawn(super::super::visit::carry(door, here.clone()));
+            let (_keep, target) = tokio::sync::watch::channel(super::super::visit::Target::Friend(here.clone()));
+            tokio::spawn(super::super::visit::carry(door, target));
             let ear = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let ear_at = ear.local_addr().unwrap();
             tokio::spawn(super::super::visit::voice_to_friend(here.clone(), ear));

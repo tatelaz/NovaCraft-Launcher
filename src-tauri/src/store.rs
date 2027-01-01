@@ -43,6 +43,9 @@ pub struct Profile {
     pub invite: String,
     /// È l'isola con cui chi ospita entra nel suo server: non si mostra fra le altre.
     pub hidden: bool,
+    /// Il terreno fatto da chi gioca (o preso da un suo mondo): sta in `isole/`, e
+    /// questo numero cresce a ogni modifica. 0 = quello inventato da ambiente e seme.
+    pub land: u32,
 }
 
 impl Default for Profile {
@@ -61,11 +64,17 @@ impl Default for Profile {
             last_played: None,
             invite: String::new(),
             hidden: false,
+            land: 0,
         }
     }
 }
 
 impl Profile {
+    /// Dove sta il terreno costruito da chi gioca.
+    pub fn land_path(&self) -> PathBuf {
+        utils::get_novacraft_dir().join("isole").join(format!("{}.json", utils::safe_file_stem(&self.id)))
+    }
+
     pub fn game_dir(&self) -> PathBuf {
         let base = utils::get_novacraft_dir();
         if self.dir.trim().is_empty() {
@@ -113,6 +122,12 @@ pub struct Settings {
     pub auto_update: bool,
     /// Manda da solo le segnalazioni dei crash. Si accende solo se lo sceglie chi gioca.
     pub auto_report: bool,
+    /// Se il gioco si chiude da solo, prova ad aggiustarlo e lo fa ripartire.
+    pub auto_fix: bool,
+    /// Tiene da sole le copie dei mondi delle isole.
+    pub auto_copies: bool,
+    /// Comandi, lingua, volume e visuale uguali su tutte le isole.
+    pub same_options: bool,
 }
 
 impl Default for Settings {
@@ -125,6 +140,9 @@ impl Default for Settings {
             free_on_play: true,
             auto_update: true,
             auto_report: false,
+            auto_fix: true,
+            auto_copies: true,
+            same_options: true,
         }
     }
 }
@@ -249,6 +267,7 @@ impl Store {
             id,
             play_secs: 0,
             last_played: None,
+            land: 0,
             ..draft
         };
         profile.sanitize();

@@ -17,13 +17,16 @@ use tauri::{Emitter, Manager};
 use super::downloader::{Progress, Reporter, Tracker};
 use super::install::{self, Ready};
 use super::launch::{self, LaunchSpec};
-use super::{modrinth, needs, skinpack};
+use super::doctor::{self, Cure, Next};
+use super::{modrinth, needs, options, skinpack};
 use crate::store::{now_ms, Profile, Store};
-use crate::{files, utils};
+use crate::{copies, files, utils};
 
 pub const MAX_LOG_LINES: usize = 4000;
 /// Righe di log mostrate per spiegare un crash.
 const CRASH_LINES: usize = 60;
+/// Se il gioco si chiude mentre si gioca, il motivo sta fra le ultime righe.
+const LAST_WORDS: usize = 200;
 pub const CANCELLED: &str = "annullato";
 
 /// Un lucchetto che non si blocca mai, nemmeno se un altro thread è andato in errore.
@@ -34,11 +37,13 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GameState {
-    /// "idle", "preparing" o "running".
+    /// "idle", "preparing", "running" o "mending" (il gioco è caduto e lo sto aggiustando).
     pub status: &'static str,
     pub profile_id: String,
     /// Inizio della partita, in millisecondi dal 1970.
     pub since: u64,
+    /// Che cosa ho già aggiustato da quando si è premuto Gioca.
+    pub fixes: Vec<String>,
 }
 
 /// Com'è andata l'ultima partita.
@@ -51,11 +56,16 @@ pub struct ExitReport {
     pub code: Option<i32>,
     pub log: String,
     pub crash_report: Option<String>,
-    /// Causa riconosciuta: "memory", "missing-mod", "wrong-version", "bad-mods", "graphics" o vuota.
+    /// Causa riconosciuta: "memory", "missing-mod", "wrong-version", "bad-mods", "graphics", "frozen" o vuota.
     pub cause: &'static str,
     /// La riga di log che spiega la causa.
     pub detail: String,
     pub new_shots: usize,
+    /// Che cosa ha aggiustato il dottore per farlo partire. Se è comunque un crash,
+    /// sono i tentativi andati a vuoto (già annullati).
+    pub fixes: Vec<String>,
+    /// Per aggiustarlo serviva internet, e non c'era.
+    pub offline: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -112,6 +122,8 @@ pub struct Session {
     /// È stato il launcher a togliere la finestra (e quindi deve rimetterla).
     window_freed: AtomicBool,
     last_exit: Mutex<Option<ExitReport>>,
+    /// Gli aggiustamenti fatti da quando si è premuto Gioca.
+    cure: Mutex<Cure>,
 }
 
 impl Session {
@@ -126,6 +138,7 @@ impl Session {
             stopped: AtomicBool::new(false),
             window_freed: AtomicBool::new(false),
             last_exit: Mutex::default(),
+            cure: Mutex::default(),
         }
     }
 
@@ -190,14 +203,15 @@ impl Session {
         {
             let mut game = lock(&self.game);
             match game.status {
-                "idle" => {}
+                "idle" | "mending" => {}
                 "running" => return Err("Minecraft è già aperto".to_string()),
                 _ => return Err("Sto già preparando un'isola: aspetta che finisca".to_string()),
             }
             game.status = "preparing";
         }
         *lock(&self.progress) = Progress { phase: "check", ..Default::default() };
-        self.set_game(app, GameState { status: "preparing", profile_id: profile_id.into(), since: 0 });
+        let fixes = lock(&self.cure).said.clone();
+        self.set_game(app, GameState { status: "preparing", profile_id: profile_id.into(), since: 0, fixes });
         Ok(())
     }
 
@@ -228,6 +242,7 @@ where
 }
 
 /// Il server in cui entrare subito: la sua porta su questo computer e le skin di chi ci gioca.
+#[derive(Clone)]
 pub struct Join {
     pub port: u16,
     pub skins: Vec<(String, Vec<u8>)>,
@@ -240,12 +255,31 @@ pub async fn play(
     world: Option<String>,
     join: Option<Join>,
 ) -> Result<(), String> {
+    {
+        let session = app.state::<Session>();
+        if session.game().status == "idle" {
+            *lock(&session.cure) = Cure::default();
+        }
+    }
+    launch(app, Trip { profile_id, world, join }, false).await
+}
+
+/// Dove si stava andando: serve per ripartire uguale dopo un aggiustamento.
+#[derive(Clone)]
+struct Trip {
+    profile_id: String,
+    world: Option<String>,
+    join: Option<Join>,
+}
+
+async fn launch(app: tauri::AppHandle, trip: Trip, thorough: bool) -> Result<(), String> {
     let session = app.state::<Session>();
+    let Trip { profile_id, world, join } = trip.clone();
     let profile = session.profile(&profile_id)?;
     let (ready, mine) = with_progress(&app, &profile_id, |t| {
         let (profile, session) = (profile.clone(), &session);
         async move {
-            let ready = install::prepare(&profile, &t, false).await?;
+            let ready = install::prepare(&profile, &t, thorough).await?;
             // Il nome si legge solo adesso: durante un download lungo si può cambiare.
             let username = session.store().settings.username.clone();
             let skin = files::skin_png(&username).await;
@@ -255,7 +289,7 @@ pub async fn play(
     .await?;
     let (port, others) = join.map_or((None, Vec::new()), |j| (Some(j.port), j.skins));
     let skins: Vec<_> = mine.into_iter().chain(others).collect();
-    if let Err(e) = start(&app, profile, ready, &skins, world, port) {
+    if let Err(e) = start(&app, profile, ready, &skins, world, port, trip) {
         session.idle(&app);
         return Err(e);
     }
@@ -282,21 +316,25 @@ fn start(
     skins: &[(String, Vec<u8>)],
     world: Option<String>,
     join: Option<u16>,
+    trip: Trip,
 ) -> Result<(), String> {
     let session = app.state::<Session>();
     let base = utils::get_novacraft_dir();
     let game_dir = profile.game_dir();
     std::fs::create_dir_all(&game_dir).map_err(|e| format!("Impossibile creare la cartella di gioco: {}", e))?;
 
-    let (username, free_on_play) = {
+    let (username, free_on_play, everyone) = {
         let mut store = session.store();
         store.settings.remember_name();
         if let Ok(p) = store.profile_mut(&profile.id) {
             p.last_played = Some(now_ms());
         }
         let _ = store.save();
-        (store.settings.username.clone(), store.settings.free_on_play)
+        let everyone = store.settings.same_options.then(|| store.profiles.clone());
+        (store.settings.username.clone(), store.settings.free_on_play, everyone)
     };
+    // Comandi, lingua e volume come sulle altre isole.
+    let options = everyone.map(|all| options::before_play(&profile, &all));
 
     // Le skin diventano visibili in gioco con un pacchetto risorse.
     let worn = skinpack::apply(&game_dir, &ready.vanilla.client_jar(&base), skins, ready.vanilla.is_legacy());
@@ -353,26 +391,43 @@ fn start(
     }
     session.stopped.store(false, Ordering::Relaxed);
     *lock(&session.child) = Some(child);
-    session.set_game(app, GameState { status: "running", profile_id: profile.id.clone(), since: now_ms() });
+    let fixes = lock(&session.cure).said.clone();
+    session.set_game(app, GameState { status: "running", profile_id: profile.id.clone(), since: now_ms(), fixes });
 
     let app = app.clone();
-    thread::spawn(move || watch(app, profile.id, game_dir, started_at, readers, free_on_play));
+    let game = Game { profile, game_dir, started_at, free_on_play, ram_mb, trip, options };
+    thread::spawn(move || watch(app, game, readers));
     Ok(())
 }
 
-/// Segue la partita fino alla fine (in un thread a parte, quasi sempre addormentato).
-fn watch(
-    app: tauri::AppHandle,
-    profile_id: String,
+/// Una partita avviata.
+struct Game {
+    profile: Profile,
     game_dir: PathBuf,
     started_at: SystemTime,
-    readers: Vec<thread::JoinHandle<()>>,
     free_on_play: bool,
-) {
+    ram_mb: u32,
+    trip: Trip,
+    /// Com'erano le impostazioni di Minecraft alla partenza.
+    options: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Se resta in piedi per tanto dopo il menu, è partito davvero.
+const STANDS: u64 = 20;
+
+/// Segue la partita fino alla fine (in un thread a parte, quasi sempre addormentato).
+fn watch(app: tauri::AppHandle, game: Game, readers: Vec<thread::JoinHandle<()>>) {
+    let Game { profile, game_dir, started_at, free_on_play, ram_mb, trip, options } = game;
+    let profile_id = profile.id.clone();
     let session = app.state::<Session>();
     let started = Instant::now();
     let mut saved = 0;
     let mut freed = !free_on_play;
+    let mut menu: Option<u64> = None; // quando è arrivato al menu
+    let mut doomed: Option<Instant> = None;
+    let mut read = 0; // fin dove ho letto il registro
+    let auto_fix = session.store().settings.auto_fix;
+    let mut good = false;
 
     let code = loop {
         thread::sleep(Duration::from_millis(400));
@@ -391,8 +446,28 @@ fn watch(
             add_play_time(&session, &profile_id, secs - saved);
             saved = secs;
         }
+        if auto_fix && doomed.is_none() && !good {
+            let page = session.log_since(read);
+            read = page.next;
+            doomed = page.lines.iter().any(|l| is_doomed(&l.text)).then(Instant::now);
+        }
+        // Il tempo di scrivere tutto il motivo, poi lo si chiude: a sistemare pensiamo noi.
+        if doomed.is_some_and(|d| d.elapsed() > Duration::from_millis(1500)) {
+            if let Some(child) = lock(&session.child).as_mut() {
+                let _ = child.kill();
+            }
+        }
+        if !good {
+            if menu.is_none() && game_window_ready(&session) {
+                menu = Some(secs);
+            }
+            if menu.is_some_and(|m| secs >= m + STANDS) {
+                good = true;
+                doctor::remember_good(&game_dir);
+            }
+        }
         // Appena il gioco ha la sua finestra, il launcher si fa da parte.
-        if !freed && (secs >= 25 || (secs >= 3 && game_window_ready(&session))) {
+        if !freed && (secs >= 25 || (secs >= 3 && menu.is_some())) {
             freed = true;
             if let Some(window) = app.get_webview_window("main") {
                 session.window_freed.store(true, Ordering::Relaxed);
@@ -407,15 +482,25 @@ fn watch(
 
     let secs = started.elapsed().as_secs();
     add_play_time(&session, &profile_id, secs - saved);
+    if let Some(before) = &options {
+        options::after_play(&profile, before);
+    }
     let stopped = session.stopped.load(Ordering::Relaxed);
     // Forge e NeoForge, se manca una mod, non si chiudono: mostrano una pagina
     // d'errore in inglese. Per chi gioca è comunque una partita non partita.
     // Lo stesso fanno i Minecraft antichi quando mancano i driver video.
     let refused = lock(&session.log).lines.iter().any(|l| [FORGE_REFUSES, NO_DRIVERS].iter().any(|s| l.text.contains(s)));
+    let playing = game_window_ready(&session);
     let crashed = !stopped && (code != Some(0) || refused);
     let (cause, detail, tail) = {
         let log = lock(&session.log);
-        let (cause, detail) = if crashed { explain(log.lines.iter().map(|l| l.text.as_str())) } else { ("", String::new()) };
+        let (cause, detail) = match crashed {
+            false => ("", String::new()),
+            true => match explain(log.lines.iter().map(|l| l.text.as_str()), playing) {
+                ("", _) if code == Some(FROZEN) => ("frozen", String::new()),
+                known => known,
+            },
+        };
         let tail = if crashed {
             log.tail(CRASH_LINES).iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
         } else {
@@ -424,6 +509,28 @@ fn watch(
         (cause, detail, tail)
     };
     session.note(format!("Minecraft chiuso (codice {}, dopo {} s)", code.map_or("?".into(), |c| c.to_string()), secs));
+    let crash_report = crashed.then(|| newest_since(&game_dir.join("crash-reports"), started_at)).flatten();
+
+    // È caduto: prima di dare la notizia si prova ad aggiustarlo e a farlo ripartire.
+    if crashed && auto_fix && code != Some(FROZEN) {
+        let playing = playing && !refused;
+        match mend(&app, &profile, &game_dir, crash_report.as_deref(), playing, ram_mb, trip) {
+            Mended::Again => return, // la partita nuova ha già chi la guarda
+            Mended::No => {}
+        }
+    }
+    let mut cure = std::mem::take(&mut *lock(&session.cure));
+    if crashed {
+        // Non è bastato: tutto torna com'era.
+        cure.take_back(&game_dir);
+        if let Some((ram, build)) = cure.before.take() {
+            let mut store = session.store();
+            if let Ok(p) = store.profile_mut(&profile_id) {
+                (p.ram_mb, p.loader_version) = (ram, build);
+            }
+            let _ = store.save();
+        }
+    }
 
     let report = ExitReport {
         profile_id,
@@ -431,10 +538,12 @@ fn watch(
         crashed,
         code,
         log: tail,
-        crash_report: crashed.then(|| newest_since(&game_dir.join("crash-reports"), started_at)).flatten(),
+        crash_report,
         cause,
         detail,
         new_shots: count_since(&game_dir.join("screenshots"), started_at),
+        fixes: cure.said,
+        offline: cure.offline,
     };
     *lock(&session.last_exit) = Some(report);
     session.idle(&app);
@@ -444,11 +553,96 @@ fn watch(
         if app.get_webview_window("main").is_none() {
             open_window(&app);
         }
-    } else if app.get_webview_window("main").is_none() && app.state::<crate::server::run::Servers>().is_off() {
+    }
+    let _ = app.emit("exited", ());
+    copy_worlds(&app);
+    if app.get_webview_window("main").is_none() && !session.is_running() && app.state::<crate::server::run::Servers>().is_off() {
         // L'ha chiusa l'utente mentre giocava: non serve più restare aperti.
         app.exit(0);
     }
-    let _ = app.emit("exited", ());
+}
+
+/// Fa le copie dei mondi giocati da poco. Se intanto si torna a giocare smette subito:
+/// un mondo aperto cambia mentre lo si copia.
+pub fn copy_worlds(app: &tauri::AppHandle) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _alone = lock(&ONE);
+    let session = app.state::<Session>();
+    let (wanted, profiles) = {
+        let store = session.store();
+        (store.settings.auto_copies, store.profiles.clone())
+    };
+    if !wanted {
+        return;
+    }
+    for profile in profiles {
+        copies::catch_up(&profile.game_dir(), &|| session.game().status != "idle");
+    }
+}
+
+enum Mended {
+    /// Aggiustato qualcosa, e il gioco sta già ripartendo.
+    Again,
+    No,
+}
+
+/// Chiama il dottore e, se ha trovato qualcosa da fare, riavvia il gioco.
+fn mend(app: &tauri::AppHandle, profile: &Profile, dir: &Path, report: Option<&str>, playing: bool, ram_mb: u32, mut trip: Trip) -> Mended {
+    let session = app.state::<Session>();
+    let mut cure = lock(&session.cure).clone();
+    session.set_game(app, GameState { status: "mending", profile_id: profile.id.clone(), since: 0, fixes: cure.said.clone() });
+    // La finestra era sparita per far posto al gioco: adesso serve per dire che cosa succede.
+    if session.window_freed.swap(false, Ordering::Relaxed) && app.get_webview_window("main").is_none() {
+        open_window(app);
+    }
+    let case = doctor::Case {
+        dir,
+        loader: profile.loader(),
+        version: &profile.version,
+        log: lock(&session.log).lines.iter().map(|l| l.text.clone()).collect(),
+        report: report.and_then(|p| std::fs::read(p).ok()).map(|d| decode(&d)),
+        playing,
+        server: false,
+        ram_mb,
+        system_ram_mb: utils::system_ram_mb(),
+        pinned: !profile.loader_version.is_empty(),
+    };
+    let next = tauri::async_runtime::block_on(async {
+        tokio::select! {
+            next = doctor::treat(&case, &mut cure) => next,
+            _ = session.cancel.notified() => None,
+        }
+    });
+    if next.is_some() && cure.before.is_none() {
+        cure.before = Some((profile.ram_mb, profile.loader_version.clone()));
+    }
+    let removed = cure.removed;
+    *lock(&session.cure) = cure;
+    let Some(next) = next else { return Mended::No };
+    if removed {
+        // Un mondo aperto senza la mod che ha fatto certi blocchi li perde: prima una
+        // copia, e si riapre al menu, così a entrare è chi gioca, sapendolo.
+        copies::catch_up(dir, &|| false);
+        trip.world = None;
+    }
+    {
+        let mut store = session.store();
+        if let Ok(p) = store.profile_mut(&profile.id) {
+            match next {
+                Next::Ram(mb) => p.ram_mb = mb,
+                Next::Unpin => p.loader_version.clear(),
+                Next::Again | Next::Repair => {}
+            }
+        }
+        let _ = store.save();
+    }
+    match tauri::async_runtime::block_on(launch(app.clone(), trip, next == Next::Repair)) {
+        Ok(()) => Mended::Again,
+        Err(e) => {
+            session.note(format!("Non sono riuscito a riprovare: {}", e));
+            Mended::No
+        }
+    }
 }
 
 /// Apre (o riapre) la finestra del launcher; se c'è già la porta davanti.
@@ -584,6 +778,14 @@ fn without_welcome(options: &str) -> Option<String> {
 
 const NO_DRIVERS: &str = "Pixel format not accelerated";
 const FORGE_REFUSES: &str = "Missing or unsupported mandatory dependencies";
+/// Dopo queste righe il gioco non parte più, ma resta fermo su una finestra in
+/// inglese ad aspettare un clic.
+const DOOMED: [&str; 4] = ["Incompatible mods found!", "Incompatible mod set!", FORGE_REFUSES, "Mod loading has failed"];
+
+/// Il gioco ha già rinunciato a partire?
+pub fn is_doomed(line: &str) -> bool {
+    DOOMED.iter().any(|s| line.contains(s))
+}
 
 /// Traduce la riga con cui Forge e NeoForge dicono che cosa manca:
 /// "Mod ID: 'mantle', Requested by: 'tconstruct', Expected range: '[1.9,)', Actual version: '[MISSING]'"
@@ -600,8 +802,16 @@ fn missing_dependency(line: &str) -> Option<String> {
     })
 }
 
+/// Windows chiude così un gioco che non risponde più.
+const FROZEN: i32 = 0xCFFF_FFFFu32 as i32;
+/// Fabric segnala allo stesso modo i guai veri e i suoi consigli: questi non fermano niente.
+const ADVICE: [&str; 3] = [" recommends ", " suggests ", "for the optimal experience"];
+
 /// Riconosce le cause di crash più comuni e la riga che le racconta.
-pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, String) {
+///
+/// `playing`: il gioco era già arrivato al menu. Allora le mod c'erano tutte, e le
+/// lamentele scritte all'avvio non c'entrano con quello che è successo dopo.
+pub fn explain<'a>(lines: impl Iterator<Item = &'a str>, playing: bool) -> (&'static str, String) {
     const CAUSES: [(&str, &[&str]); 5] = [
         ("memory", &["OutOfMemoryError", "Could not reserve enough space", "insufficient memory"]),
         (
@@ -625,10 +835,16 @@ pub fn explain<'a>(lines: impl Iterator<Item = &'a str>) -> (&'static str, Strin
         ),
         ("graphics", &["GLFW error 65542", "GLFW error 65543", NO_DRIVERS, "does not support OpenGL", "WGL: The driver does not appear to support OpenGL"]),
     ];
-    let lines: Vec<&str> = lines.collect();
+    let lines: Vec<&str> = lines.filter(|l| !ADVICE.iter().any(|a| l.contains(a))).collect();
+    // Forge apre la sua finestra anche solo per dire che manca una mod.
+    let started = playing && !lines.iter().any(|l| l.contains(FORGE_REFUSES));
     for (cause, signs) in CAUSES {
+        if started && ["missing-mod", "wrong-version"].contains(&cause) {
+            continue;
+        }
+        let from = if started && cause == "bad-mods" { lines.len().saturating_sub(LAST_WORDS) } else { 0 };
         for sign in signs {
-            if let Some(line) = lines.iter().find(|l| l.contains(sign)) {
+            if let Some(line) = lines[from..].iter().find(|l| l.contains(sign)) {
                 if let Some(text) = missing_dependency(line).or_else(|| wrong_version(line)) {
                     return (cause, text);
                 }
@@ -722,11 +938,11 @@ mod tests {
 
     #[test]
     fn explains_common_crashes() {
-        let (c, d) = explain(["ok", "\t - Mod 'Sodium Extra' requires any version of sodium, which is missing!"].into_iter());
+        let (c, d) = explain(["ok", "\t - Mod 'Sodium Extra' requires any version of sodium, which is missing!"].into_iter(), false);
         assert_eq!(c, "missing-mod");
         assert!(d.starts_with("Mod 'Sodium Extra'"));
         let forge = "\tMod ID: 'neoforge', Requested by: 'create', Expected range: '[21.1.219,)', Actual version: '21.1.200'";
-        let (c, d) = explain([FORGE_REFUSES, forge].into_iter());
+        let (c, d) = explain([FORGE_REFUSES, forge].into_iter(), true);
         assert_eq!((c, d.as_str()), ("missing-mod", "create vuole neoforge dalla versione 21.1.219 in su, ma qui c'è la 21.1.200"));
         assert_eq!(
             missing_dependency("Mod ID: 'mantle', Requested by: 'tconstruct', Expected range: '', Actual version: '[MISSING]'").unwrap(),
@@ -738,7 +954,7 @@ mod tests {
             "\t - Replace mod 'Sodium' (sodium) 0.4.10+build.27 with version 0.5.3.",
             "\t - Mod 'Iris' (iris) 1.6.11 requires version 0.5.3 of mod 'Sodium' (sodium), but only the wrong version is present: 0.4.10+build.27!",
         ];
-        let (c, d) = explain(iris.into_iter());
+        let (c, d) = explain(iris.into_iter(), false);
         assert_eq!((c, d.as_str()), ("wrong-version", "Iris vuole Sodium 0.5.3, ma qui c'è la 0.4.10"));
         assert_eq!(
             wrong_version("- Mod 'A' (a) 1 requires version 0.9.3- or later of mod 'B' (b), but only the wrong version is present: 0.8.0!").unwrap(),
@@ -748,8 +964,15 @@ mod tests {
             wrong_version("- Mod 'A' (a) 1 requires any 0.6.x version of mod 'B' (b), but only the wrong version is present: 0.8.0!").unwrap(),
             "A vuole un'altra versione di B, ma qui c'è la 0.8.0"
         );
-        assert_eq!(explain(["java.lang.OutOfMemoryError: Java heap space"].into_iter()).0, "memory");
-        assert_eq!(explain(["org.lwjgl.LWJGLException: Pixel format not accelerated"].into_iter()).0, "graphics");
-        assert_eq!(explain(["tutto bene"].into_iter()).0, "");
+        let cause = |line: &'static str, playing| explain([line].into_iter(), playing).0;
+        assert_eq!(cause("java.lang.OutOfMemoryError: Java heap space", true), "memory");
+        assert_eq!(cause("org.lwjgl.LWJGLException: Pixel format not accelerated", false), "graphics");
+        assert_eq!(cause("tutto bene", false), "");
+        // Una mod solo consigliata non è una mod che manca (da una segnalazione).
+        let advice = "Mod 'Make Bubbles Pop' (make_bubbles_pop) 0.3.0-fabric recommends any version of midnightlib, which is missing!";
+        assert_eq!(cause(advice, false), "");
+        // Chi stava già giocando le mod le aveva tutte.
+        assert_eq!(cause("Mod 'A' (a) 1 requires any version of b, which is missing!", true), "");
+        assert_eq!(FROZEN, -805306369);
     }
 }

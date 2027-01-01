@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use tauri::{Manager, State};
 
 use crate::minecraft::session::{self, ExitReport, GameState, LogPage, Session};
-use crate::minecraft::{content, downloader::Progress, java, launch, loader::{self, Loader}, manifest, modpack, modrinth, worlds};
+use crate::minecraft::{anvil, content, downloader::Progress, java, launch, loader::{self, Loader}, manifest, modpack, modrinth, worlds};
 use crate::server::run::Servers;
 use crate::store::{Profile, Settings, Store};
-use crate::{files, report, update, utils};
+use crate::{copies, files, report, update, utils};
 
 type Res<T> = Result<T, String>;
 
@@ -380,10 +380,85 @@ pub async fn world_list(session: State<'_, Session>, id: String) -> Res<Vec<worl
     blocking(move || worlds::list(&dir, true)).await
 }
 
+/// Una copia chiesta da chi gioca, o fatta `before` qualcosa che non si può annullare.
 #[tauri::command]
-pub async fn world_backup(session: State<'_, Session>, id: String, folder: String, label: String) -> Res<String> {
+pub async fn world_backup(session: State<'_, Session>, id: String, folder: String, before: bool) -> Res<()> {
     let dir = game_dir(&session, &id)?;
-    blocking(move || worlds::backup(&dir, &folder, &label)).await?
+    blocking(move || copies::take_world(&dir, &folder, if before { "prima" } else { "mano" }, &|| false)).await?.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn world_copies(session: State<'_, Session>, id: String, folder: String) -> Res<Vec<copies::Shown>> {
+    let dir = game_dir(&session, &id)?;
+    blocking(move || copies::list_world(&dir, &folder)).await?
+}
+
+/// Torna a una copia; restituisce il codice per annullare.
+#[tauri::command]
+pub async fn world_restore(session: State<'_, Session>, id: String, folder: String, copy: String) -> Res<String> {
+    if session.is_busy(&id) {
+        return Err("Chiudi prima il gioco: il mondo potrebbe essere aperto".to_string());
+    }
+    let dir = game_dir(&session, &id)?;
+    blocking(move || copies::restore_world(&dir, &folder, &copy)).await?
+}
+
+#[tauri::command]
+pub async fn world_restore_undo(session: State<'_, Session>, id: String, folder: String, token: String) -> Res<()> {
+    if session.is_busy(&id) {
+        return Err("Chiudi prima il gioco: il mondo potrebbe essere aperto".to_string());
+    }
+    let dir = game_dir(&session, &id)?;
+    blocking(move || copies::undo_restore(&dir, &folder, &token)).await?
+}
+
+// ---------- L'isola fatta da chi gioca ----------
+
+/// Più grande di così non è un'isola.
+const MAX_LAND: usize = 8 << 20;
+
+/// Un pezzo di un mondo da far galleggiare: intorno al punto scelto, o dove si è vissuto di più.
+#[tauri::command]
+pub async fn land_cut(session: State<'_, Session>, id: String, folder: String, at: Option<(i32, i32)>, size: usize) -> Res<anvil::Cut> {
+    let world = game_dir(&session, &id)?.join("saves").join(utils::bare_file_name(&folder)?);
+    blocking(move || anvil::cut(&world, at, size)).await?
+}
+
+#[tauri::command]
+pub async fn land_get(session: State<'_, Session>, id: String) -> Res<Option<Value>> {
+    let path = session.profile(&id)?.land_path();
+    blocking(move || std::fs::read(path).ok().and_then(|d| serde_json::from_slice(&d).ok())).await
+}
+
+/// Salva il terreno dell'isola; `None` torna a quello inventato. Il file di prima resta
+/// nel cestino del launcher.
+#[tauri::command]
+pub fn land_save(session: State<'_, Session>, id: String, land: Option<Value>) -> Res<Profile> {
+    let path = session.profile(&id)?.land_path();
+    match &land {
+        Some(land) => {
+            let text = serde_json::to_vec(land).map_err(|e| e.to_string())?;
+            if text.len() > MAX_LAND {
+                return Err("L'isola è diventata troppo grande".to_string());
+            }
+            crate::minecraft::downloader::write_atomic(&path, &text)?;
+        }
+        None if path.exists() => drop(files::trash(&path)?),
+        None => {}
+    }
+    let mut store = session.store();
+    let profile = store.profile_mut(&id)?;
+    profile.land = if land.is_some() { profile.land.wrapping_add(1).max(1) } else { 0 };
+    let copy = profile.clone();
+    store.save()?;
+    Ok(copy)
+}
+
+/// Che cosa è stato esplorato di un mondo, per la mappa.
+#[tauri::command]
+pub async fn world_atlas(session: State<'_, Session>, id: String, folder: String) -> Res<anvil::Atlas> {
+    let world = game_dir(&session, &id)?.join("saves").join(utils::bare_file_name(&folder)?);
+    blocking(move || anvil::atlas(&world)).await
 }
 
 #[tauri::command]

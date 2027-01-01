@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::minecraft::loader::{self, Loader};
-use crate::minecraft::{content, downloader, forge, manifest, worlds};
+use crate::minecraft::{anvil, content, downloader, forge, manifest, worlds};
 use crate::server::store::ServerStore;
 use crate::store::{clean_username, now_ms, Profile, Store};
 use crate::utils;
@@ -220,6 +220,12 @@ pub fn serve(store: &Store, servers: &ServerStore, path: &str) -> Option<(Vec<u8
         ["world", id, folder] => {
             let path = dir(id)?.join("saves").join(utils::bare_file_name(folder).ok()?).join("icon.png");
             Some((std::fs::read(path).ok()?, "image/png"))
+        }
+        // Un quadrato della mappa: r = "0.-1", più un numero che cambia quando il mondo cambia.
+        ["tile", id, folder, at, _] => {
+            let world = dir(id)?.join("saves").join(utils::bare_file_name(folder).ok()?);
+            let (rx, rz) = at.split_once('.')?;
+            Some((anvil::tile(&world, rx.parse().ok()?, rz.parse().ok()?)?, "application/octet-stream"))
         }
         ["icon", id, kind, file] => Some((content::icon(&dir(id)?, kind, file)?, "image/png")),
         _ => None,

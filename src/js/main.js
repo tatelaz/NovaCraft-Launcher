@@ -24,6 +24,8 @@ import { gameConsole, settings } from './views/settings.js';
 import { closeAllSheets, closeSheet, sheetOpen } from './views/sheet.js';
 import { visitPage } from './views/visit.js';
 import { watchTroubles } from './views/feedback.js';
+import { worldMap } from './views/map.js';
+import { refreshIsland } from './views/worldisle.js';
 import { worlds } from './views/worlds.js';
 
 const page = document.getElementById('page');
@@ -33,6 +35,7 @@ const ROUTES = {
   'mods-installed': (p) => mods(p, 'installed'),
   modpacks: (p) => mods(p, 'modpacks'),
   worlds,
+  map: worldMap,
   photos,
   settings,
   console: (p) => gameConsole(p),
@@ -46,7 +49,7 @@ const ROUTES = {
 /** Le schermate con l'isola in vista. */
 const WITH_ISLAND = ['home', 'server', 'visit'];
 /** Schermate e voci del menu a cui appartengono. */
-const TAB = { 'mods-installed': 'mods', modpacks: 'mods', console: 'settings', 'server-preset': 'server', 'server-mods': 'server', 'server-modpacks': 'server', 'server-console': 'server', visit: 'home' };
+const TAB = { 'mods-installed': 'mods', modpacks: 'mods', map: 'worlds', console: 'settings', 'server-preset': 'server', 'server-mods': 'server', 'server-modpacks': 'server', 'server-console': 'server', visit: 'home' };
 let route = null;
 let leave = null;
 let look = () => null;
@@ -235,6 +238,7 @@ async function start() {
   const moved = await importLegacy().catch(console.error);
 
   scene.init(document.getElementById('sky'), document.getElementById('world'));
+  if (import.meta.env.DEV) window.scene = scene; // per guardarci dentro dal browser
   scene.setMotion(state.settings.motion);
   scene.show(active(), { instant: true });
   scene.setSky(state.settings.sky);
@@ -243,6 +247,7 @@ async function start() {
   on('active', showLook);
   on('sheet', showLook);
   on('active', syncScene);
+  on('played', (id) => refreshIsland(id).catch(console.error));
   on('settings', (patch) => {
     if ('sky' in patch) scene.setSky(patch.sky);
     if ('motion' in patch) scene.setMotion(patch.motion);

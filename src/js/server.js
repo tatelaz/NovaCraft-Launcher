@@ -3,7 +3,7 @@
 import { invoke, listen, openWeb } from './api.js';
 import { scene } from './scene.js';
 import { emit, on, reloadStore, state } from './state.js';
-import { button, confirm, dialog, failed, h, toast } from './ui/dom.js';
+import { ago, button, confirm, dialog, failed, h, toast } from './ui/dom.js';
 import { skinOf } from './views/player.js';
 
 export const servers = {
@@ -13,6 +13,8 @@ export const servers = {
   live: { status: 'off', id: '', players: [], knocks: [], problems: [], pregen: -1 },
   progress: { phase: 'check', done: 0, total: 0, speed: 0 },
   options: {}, // per ogni programma, gli interruttori possibili
+  relays: {}, // per i server che possono passare di mano: chi li ha adesso
+  me: '', // la chiave di questo launcher
 };
 export const visit = { status: '', code: '', card: null, why: '', strangers: [], invite: null, eager: false };
 
@@ -35,7 +37,7 @@ export const activeServer = () => servers.list.find((s) => s.id === servers.acti
 export const isLive = (s) => !!s && servers.live.status !== 'off' && servers.live.id === s.id;
 
 function apply(boot) {
-  Object.assign(servers, { list: boot.store.servers, active: boot.store.active, eula: boot.store.eula, live: boot.live, progress: boot.progress, options: boot.options });
+  Object.assign(servers, { list: boot.store.servers, active: boot.store.active, eula: boot.store.eula, live: boot.live, progress: boot.progress, options: boot.options, relays: boot.relays || {}, me: boot.me || '' });
   Object.assign(visit, boot.visit);
 }
 
@@ -85,12 +87,20 @@ export async function listenServers() {
       const s = servers.list.find((x) => x.id === live.id);
       toast(`Per la ${s?.version} con ${softwareName(s)} non ${live.problems.length === 1 ? 'esiste ancora' : 'esistono ancora'}: ${live.problems.map((p) => PROBLEMS[p] || p).join(', ')}. Tutto il resto funziona.`);
     }
+    if (live.status === 'on' && before.status !== 'on' && live.fixes?.length) toast(`Il server non si accendeva, e l’ho aggiustato: ${new Intl.ListFormat('it').format(live.fixes)}.`, { time: 20000 });
+    if (before.passing && live.status === 'off') toast(`Fatto: adesso il server lo tiene acceso ${before.passing}.`);
     if (before.status !== 'off' && live.status === 'off') {
       reloadServers().catch(console.error); // copie, amici e aggiunte possono essere cambiati
       if (live.error) toast(`Il server si è spento da solo. ${live.error}`, { error: true, action: { label: 'Segnala', run: () => reportServer(live.id, live.error) } });
     }
     emit('live');
   });
+  await listen('relay', (relays) => {
+    servers.relays = relays;
+    emit('live');
+  });
+  await listen('servers-changed', () => reloadServers().catch(console.error));
+  await listen('relay-failed', (e) => toast(`Il server che ti hanno passato non si accende. ${e}`, { error: true }));
   await listen('server-progress', (p) => {
     servers.progress = p;
     emit('server-progress');
@@ -149,22 +159,79 @@ function acceptRules() {
   });
 }
 
-export async function startServer(server) {
+/** Il server può passare di mano, ed è di qualcun altro in questo momento? */
+export const relayOf = (s) => (s?.relay ? { status: '', who: '', near: [], done: 0, total: 0, ...servers.relays[s.id] } : null);
+
+/** Entra in un server che adesso tiene acceso un amico. */
+export const joinRelay = (server) => invoke('server_link', { id: server.id }).then((link) => openInvite(link, true)).catch(failed('Non riesco a entrare'));
+
+/** Perché non si può accendere la propria copia, e che cosa si può fare. */
+function explainRelay(server, said) {
+  const [, what, who, fresh] = said.split(':');
+  if (what === 'acceso') {
+    const close = dialog(`Lo tiene già acceso ${who}`, h('p', 'Il mondo è uno solo, quindi lo può ospitare una persona alla volta. Puoi entrare anche tu.'), [
+      button('Chiudi', { onclick: () => close() }),
+      button('Entra', { icon: 'play', kind: 'go', onclick: () => { close(); joinRelay(server); } }),
+    ]);
+    return;
+  }
+  const mine = +fresh ? `La tua copia è di ${ago(+fresh)} alle ${new Date(+fresh).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}` : 'Tu non hai ancora una copia';
+  const close = dialog(`L’ultima partita ce l’ha ${who}`,
+    h('div.stack',
+      h('p', `${mine}, ma dopo ci hanno giocato ancora. Se ${who} apre NovaCraft anche solo un minuto, ricevo tutto da solo e poi puoi accenderlo.`),
+      h('p', 'Se parti adesso riparti dalla tua copia: quello che hanno fatto dopo non ci sarà. Non si perde, resta fra le copie sul suo computer.')),
+    [
+      +fresh && button('Parti dalla mia', { onclick: () => { close(); startServer(server, true); } }),
+      button('Aspetto', { kind: 'go', onclick: () => close() }),
+    ]);
+}
+
+/** Passa il server acceso a un amico, con tutti dentro. */
+export async function passServer(server, near) {
+  const ok = await confirm(`Passare il server a ${near.name}?`, h('div.stack',
+    h('p', `Chi è dentro resta sulla schermata di caricamento per un minuto e si ritrova nello stesso posto, sul computer di ${near.name}. Il link non cambia.`),
+    h('p', 'Tu puoi restare a giocare, o chiudere tutto e andare a letto.')), `Passalo a ${near.name}`);
+  if (!ok) return;
+  try {
+    await invoke('server_pass', { id: server.id, key: near.key });
+  } catch (e) {
+    failed(`Non riesco a passarlo a ${near.name}`)(e);
+  }
+}
+
+export async function startServer(server, anyway = false) {
   if (!servers.eula) {
     if (!(await acceptRules())) return;
     await invoke('server_accept_rules');
     servers.eula = true;
   }
   try {
-    await invoke('server_start', { id: server.id });
+    await invoke('server_start', { id: server.id, anyway });
   } catch (e) {
+    if (String(e).startsWith('staffetta:')) return explainRelay(server, String(e));
     if (e !== 'annullato') failed('Il server non si è acceso')(e);
   }
 }
 
 export async function stopServer() {
   const others = servers.live.players.filter((p) => p !== state.settings.username);
-  if (others.length) {
+  const server = servers.list.find((s) => s.id === servers.live.id);
+  const heir = others.length && relayOf(server)?.near[0];
+  if (heir) {
+    // C'è chi può continuare al posto nostro: spegnere non è l'unica scelta.
+    const choice = await new Promise((done) => {
+      let picked = '';
+      const pick = (what) => () => { picked = what; close(); };
+      const close = dialog('Vai via?', h('p', `Dentro ${others.length === 1 ? `c’è ${others[0]}` : `ci sono ${others.join(', ')}`}. ${heir.name} può tenerlo acceso al posto tuo, senza che nessuno esca.`), [
+        button('Annulla', { onclick: pick('') }),
+        button('Spegni', { onclick: pick('off') }),
+        button(`Passalo a ${heir.name}`, { kind: 'go', onclick: pick('pass') }),
+      ]);
+      document.querySelector('dialog:last-of-type').addEventListener('close', () => done(picked));
+    });
+    if (choice === 'pass') return void (await invoke('server_pass', { id: server.id, key: heir.key }).catch(failed(`Non riesco a passarlo a ${heir.name}`)));
+    if (!choice) return;
+  } else if (others.length) {
     const ok = await confirm('Spegnere il server?', `Dentro ${others.length === 1 ? `c’è ${others[0]}` : `ci sono ${others.join(', ')}`}: ${others.length === 1 ? 'verrà scollegato' : 'verranno scollegati'}. Il mondo si salva da solo.`, 'Spegni');
     if (!ok) return;
   }
@@ -201,8 +268,32 @@ export function askInvite() {
   input.focus();
 }
 
+/** Chi ospita ci affida il server: si chiede una volta sola, e solo a una persona. */
+async function offerRelay() {
+  const { card, code } = visit;
+  const key = `novacraft-affidato:${card.link || code}`;
+  if (!card.keeper || localStorage.getItem(key)) return;
+  const ok = await confirm(`${card.host} ti affida ${card.name}`, h('div.stack',
+    h('p', `Quando ${card.host} non c’è, o va a letto, potrai accenderlo tu: stesso mondo, stesso link. Tengo io una copia aggiornata sul tuo computer.`),
+    h('p', 'Accetta solo se è una persona che conosci: insieme al mondo arrivano le sue mod, e le mod sono programmi.')), 'Accetto');
+  if (!ok) return localStorage.setItem(key, 'no');
+  if (!servers.eula) {
+    if (!(await acceptRules())) return;
+    await invoke('server_accept_rules');
+    servers.eula = true;
+  }
+  try {
+    await invoke('relay_accept', { text: card.link || code });
+    await reloadServers();
+    toast(`${card.name} è fra i tuoi server: la copia arriva mentre giochi.`);
+  } catch (e) {
+    failed('Non riesco a prenderlo in custodia')(e);
+  }
+}
+
 /** Il permesso c'è: prepara l'isola e parte. */
 export async function enterVisit() {
+  await offerRelay().catch(console.error);
   let trust = false;
   if (visit.strangers.length) {
     trust = await confirm('Ti fidi di chi ospita?',

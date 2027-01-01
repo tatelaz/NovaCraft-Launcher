@@ -11,6 +11,9 @@ const MAX_MESSAGE: u32 = 512 * 1024;
 /// A cosa serve un canale appena aperto.
 pub const GAME: u8 = b'G';
 pub const FILE: u8 = b'F';
+/// La porta su cui il launcher dell'amico aspetta il gioco: serve se il server passa di
+/// mano. Il canale resta aperto, e chi ospita ci scrive il link nuovo se cambia.
+pub const DOOR: u8 = b'D';
 
 /// La prima cosa che dice chi bussa.
 #[derive(Serialize, Deserialize, Debug)]
@@ -55,6 +58,10 @@ pub struct Card {
     pub pack: Option<String>,
     pub players: Vec<String>,
     pub max_players: u32,
+    /// L'invito che vale chiunque lo ospiti, se il server può passare di mano.
+    pub link: Option<String>,
+    /// Chi legge è fra quelli a cui il server è affidato.
+    pub keeper: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -93,8 +100,12 @@ pub async fn send<W: AsyncWrite + Unpin, T: Serialize>(out: &mut W, message: &T)
 }
 
 pub async fn receive<R: AsyncRead + Unpin, T: DeserializeOwned>(input: &mut R) -> Result<T, String> {
+    receive_up_to(input, MAX_MESSAGE).await
+}
+
+pub async fn receive_up_to<R: AsyncRead + Unpin, T: DeserializeOwned>(input: &mut R, max: u32) -> Result<T, String> {
     let len = input.read_u32_le().await.map_err(|e| e.to_string())?;
-    if len > MAX_MESSAGE {
+    if len > max {
         return Err("messaggio troppo grande".into());
     }
     let mut data = vec![0; len as usize];
@@ -185,6 +196,29 @@ pub fn who_enters(data: &[u8]) -> Entering {
     }
 }
 
+/// "Un attimo": la domanda che il server può fare a chi sta entrando. Il gioco risponde
+/// da solo, e intanto resta sulla schermata di caricamento invece di arrendersi.
+pub fn wait_question(number: u8) -> Vec<u8> {
+    const CHANNEL: &[u8] = b"novacraft:aspetta";
+    let mut body = vec![4, number & 0x7f, CHANNEL.len() as u8];
+    body.extend(CHANNEL);
+    let mut out = vec![body.len() as u8];
+    out.extend(body);
+    out
+}
+
+/// Se all'inizio dei dati c'è una risposta intera a quella domanda, quanto è lunga.
+/// `Err`: non è una risposta, il gioco sta dicendo altro.
+pub fn wait_answer(data: &[u8]) -> Option<Result<usize, ()>> {
+    let mut all = Reader(data);
+    let mut packet = match all.packet()? {
+        Ok(p) => p,
+        Err(()) => return Some(Err(())),
+    };
+    let used = data.len() - all.0.len();
+    Some(if matches!(packet.varint(), Some(Ok(2))) { Ok(used) } else { Err(()) })
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -225,6 +259,17 @@ pub mod tests {
         }
         assert_eq!(who_enters(b"GET / HTTP/1.1\r\n\r\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), Entering::Nonsense);
         assert_eq!(who_enters(&[0xFF; 12]), Entering::Nonsense);
+    }
+
+    #[test]
+    fn keeps_the_game_waiting() {
+        let q = wait_question(3);
+        assert_eq!((q[0] as usize, q[1], q[2]), (q.len() - 1, 4, 3));
+        // "non capisco la domanda numero 3", seguito da altro
+        let answer = [3, 2, 3, 0, 9, 9];
+        assert_eq!(wait_answer(&answer), Some(Ok(4)));
+        assert_eq!(wait_answer(&answer[..2]), None);
+        assert_eq!(wait_answer(&[2, 5, 1]), Some(Err(())));
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct World {
     pub version: Option<String>,
     pub icon: bool,
     pub size: u64,
+    /// Dalla 1.18 in poi: se ne può vedere un pezzo come isola, e la mappa.
+    pub readable: bool,
 }
 
 /// `sizes` calcola anche lo spazio occupato (lento sui mondi grandi).
@@ -59,6 +61,7 @@ fn read_world(dir: &Path, sizes: bool) -> World {
                     }
                     ("Data.LastPlayed", Tag::Int(n)) if n > 0 => world.last_played = n as u64,
                     ("Data.Version.Name", Tag::Text(s)) => world.version = Some(s),
+                    ("Data.DataVersion", Tag::Int(n)) => world.readable = n >= super::anvil::FIRST_DATA,
                     _ => {}
                 }
             }
@@ -67,8 +70,9 @@ fn read_world(dir: &Path, sizes: bool) -> World {
     world
 }
 
-/// Copia il mondo in uno zip dentro `backups/` e restituisce il nome del file.
+/// Le copie in zip delle versioni prima della 1.0.6: servono solo a provare che si rileggono.
 /// `label` è la data scelta dall'interfaccia (ora locale).
+#[cfg(test)]
 pub fn backup(game_dir: &Path, folder: &str, label: &str) -> Result<String, String> {
     let folder = utils::bare_file_name(folder)?;
     let source = game_dir.join("saves").join(&folder);
@@ -123,11 +127,13 @@ enum Tag {
 struct Nbt<'a> {
     data: &'a [u8],
     out: Vec<(String, Tag)>,
+    /// Quanti elenchi siamo scesi: quello che c'è dentro non interessa, ma va attraversato.
+    inside_lists: usize,
 }
 
 impl<'a> Nbt<'a> {
     fn new(data: &'a [u8]) -> Nbt<'a> {
-        Nbt { data, out: Vec::new() }
+        Nbt { data, out: Vec::new(), inside_lists: 0 }
     }
 
     fn root(mut self) -> Option<Vec<(String, Tag)>> {
@@ -174,13 +180,15 @@ impl<'a> Nbt<'a> {
     }
 
     fn value(&mut self, kind: u8, path: &str, depth: usize) -> Option<()> {
-        if depth > 64 {
+        // Le mod scrivono elenchi dentro elenchi: il limite serve solo contro i file rovinati.
+        if depth > 200 {
             return None;
         }
+        let keep = depth <= 4 && self.inside_lists == 0;
         match kind {
             1..=4 => {
                 let v = self.int([1, 2, 4, 8][kind as usize - 1])?;
-                if depth <= 4 {
+                if keep {
                     self.out.push((path.to_string(), Tag::Int(v)));
                 }
             }
@@ -197,15 +205,17 @@ impl<'a> Nbt<'a> {
             }
             8 => {
                 let v = self.text()?;
-                if depth <= 4 {
+                if keep {
                     self.out.push((path.to_string(), Tag::Text(v)));
                 }
             }
             9 => {
                 let item = self.take(1)?[0];
+                self.inside_lists += 1;
                 for _ in 0..self.int(4)?.max(0) {
-                    self.value(item, "", depth + 10)?;
+                    self.value(item, "", depth + 1)?;
                 }
+                self.inside_lists -= 1;
             }
             10 => self.compound(path, depth)?,
             _ => return None,
@@ -265,6 +275,26 @@ mod tests {
         assert!(archive.by_name("Mondo/region/r.mca").is_ok());
         assert!(backup(&dir, "../fuori", "x").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Un mondo Forge vero ha elenchi annidati prima della versione, e la versione si perdeva.
+    #[test]
+    fn nested_lists_do_not_hide_the_rest() {
+        let mut deep = vec![3, 0, 0, 0, 1, 0, 0, 0, 7];
+        for _ in 0..12 {
+            deep = [vec![9, 0, 0, 0, 1], deep].concat();
+        }
+        let mut version = tag(8, "Name", b"\x00\x061.20.1");
+        version.push(0);
+        let mut data = tag(9, "ModData", &deep);
+        data.extend(tag(10, "Version", &version));
+        data.extend(tag(3, "DataVersion", &3465i32.to_be_bytes()));
+        data.push(0);
+        let mut root = tag(10, "", &tag(10, "Data", &data));
+        root.push(0);
+        let found = Nbt::new(&root).root().unwrap();
+        assert!(found.iter().any(|(k, v)| k == "Data.Version.Name" && matches!(v, Tag::Text(t) if t == "1.20.1")));
+        assert!(found.iter().any(|(k, v)| k == "Data.DataVersion" && matches!(v, Tag::Int(3465))));
     }
 
     #[test]

@@ -10,19 +10,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 use super::invite::Invite;
 use super::link::VOICE_PORT;
 use super::run::Servers;
-use super::{setup, skins};
-use super::wire::{self, Card, Hello, Need, Refusal, Reply};
+use super::{relay, setup, skins};
+use super::store::Server;
+use super::wire::{self, Card, Entering, Hello, Need, Refusal, Reply};
 use crate::minecraft::downloader::{self, file_sha1, DownloadItem, TempFile, Tracker};
 use crate::minecraft::session::{self, lock, Join, Session};
-use crate::minecraft::{content, modpack};
+use crate::minecraft::{content, modpack, needs as mod_cards};
 use crate::store::Profile;
 use crate::utils;
+
+/// Quanto si aspetta un server che sta passando di mano.
+const MOVE_LIMIT: Duration = Duration::from_secs(6 * 60);
+/// Ogni quanto si dice al gioco "un attimo": dopo 30 secondi di silenzio rinuncerebbe.
+const PATIENCE: Duration = Duration::from_secs(8);
 
 /// Le mod si scaricano da sole solo da qui.
 const TRUSTED: &str = "https://cdn.modrinth.com/";
@@ -89,7 +96,7 @@ impl Visits {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let (servers, visits) = (app.state::<Servers>(), app.state::<Visits>());
             let trying = ["connecting", "waiting", "ready"].contains(&visits.state().status) || visits.peeks.load(Ordering::Relaxed) > 0;
-            servers.net.rest(!servers.is_off() || trying).await;
+            servers.net.rest(!servers.is_off() || trying || relay::any(&app)).await;
         });
     }
 }
@@ -129,6 +136,21 @@ pub fn knock(app: &tauri::AppHandle, code: &str) -> Result<Invite, String> {
 
 async fn talk(app: &tauri::AppHandle, invite: &Invite) -> Result<(), Refusal> {
     let visits = app.state::<Visits>();
+    let (conn, mut card, skins) = introduce(app, invite, || visits.change(app, |s| s.status = "waiting")).await?;
+    // Se la copia la teniamo già, non c'è niente da proporre.
+    card.keeper &= !app.state::<Servers>().store().servers.iter().any(|s| s.relay.is_some() && s.token_bytes() == invite.token);
+    *lock(&visits.skins) = skins;
+    *lock(&visits.conn) = Some(conn);
+    visits.change(app, |s| {
+        s.status = "ready";
+        s.strangers = card.mods.iter().filter(|n| is_stranger(n)).map(|n| n.file.clone()).collect();
+        s.card = Some(card);
+    });
+    Ok(())
+}
+
+/// Si presenta a chi ospita e aspetta la risposta. `waiting` si chiama se deve chiedere il permesso.
+async fn introduce(app: &tauri::AppHandle, invite: &Invite, waiting: impl Fn()) -> Result<(Connection, Card, Vec<skins::Worn>), Refusal> {
     let name = app.state::<Session>().store().settings.username.clone();
     let (conn, skin) = tokio::join!(reach(app, invite), skins::mine(&name));
     let conn = conn?;
@@ -137,21 +159,12 @@ async fn talk(app: &tauri::AppHandle, invite: &Invite) -> Result<(), Refusal> {
     wire::send(&mut tx, &Hello { token: invite.token, name, peek: false, skin, custom }).await.map_err(|_| Refusal::Off)?;
     loop {
         match wire::receive::<_, Reply>(&mut rx).await.map_err(|_| Refusal::Off)? {
-            Reply::Wait => visits.change(app, |s| s.status = "waiting"),
+            Reply::Wait => waiting(),
             Reply::No { why } => {
                 conn.close(0u32.into(), b"ok");
                 return Err(why);
             }
-            Reply::Welcome { card, skins } => {
-                *lock(&visits.skins) = skins::unpack(skins);
-                *lock(&visits.conn) = Some(conn);
-                visits.change(app, |s| {
-                    s.status = "ready";
-                    s.strangers = card.mods.iter().filter(|n| is_stranger(n)).map(|n| n.file.clone()).collect();
-                    s.card = Some(*card);
-                });
-                return Ok(());
-            }
+            Reply::Welcome { card, skins } => return Ok((conn, *card, skins::unpack(skins))),
         }
     }
 }
@@ -202,25 +215,163 @@ pub async fn enter(app: tauri::AppHandle, trust: bool) -> Result<Profile, String
 
     let door = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
     let port = door.local_addr().map_err(|e| e.to_string())?.port();
-    let tunnel = tauri::async_runtime::spawn(carry(door, conn.clone()));
-    // Se la porta è già presa (il server è su questo stesso computer) la voce va da sola.
-    let ear = UdpSocket::bind(("127.0.0.1", VOICE_PORT)).await;
-    let voice = ear.ok().map(|ear| tauri::async_runtime::spawn(voice_to_friend(conn.clone(), ear)));
+    let (target, looking) = watch::channel(Target::Friend(conn.clone()));
+    let tunnel = tauri::async_runtime::spawn(carry(door, looking));
     let join = Join { port, skins: lock(&visits.skins).clone() };
     let played = session::play(app.clone(), profile.id.clone(), None, Some(join)).await;
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        // Finché si gioca il collegamento resta su, anche senza finestra.
-        while handle.state::<Session>().is_running() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        // Finché si gioca il collegamento resta su, anche senza finestra, e se il server
+        // passa di mano lo si segue.
+        remain(&handle, card.link, Some(conn), port, target).await;
         tunnel.abort();
-        if let Some(v) = voice {
-            v.abort();
-        }
         handle.state::<Visits>().leave(&handle);
     });
     played.map(|_| profile)
+}
+
+/// Dove porta adesso la porta del gioco.
+#[derive(Clone)]
+pub enum Target {
+    /// Al server di un amico.
+    Friend(Connection),
+    /// A un server acceso su questo computer.
+    Here(u16),
+    /// Il server sta passando di mano: chi arriva aspetta.
+    Wait,
+    /// Da nessuna parte: è finita.
+    Gone,
+}
+
+/// Aspetta che il gioco si chiuda.
+async fn game_over(app: &tauri::AppHandle) {
+    while app.state::<Session>().game().status != "idle" {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Resta collegato finché si gioca. Se chi ospita se ne va e il server può passare di
+/// mano, aspetta che un altro lo accenda e ci porta il gioco.
+async fn remain(app: &tauri::AppHandle, link: Option<String>, first: Option<Connection>, port: u16, target: watch::Sender<Target>) {
+    let link = Arc::new(Mutex::new(link));
+    let mut conn = first;
+    loop {
+        if let Some(now) = conn.take() {
+            tauri::async_runtime::spawn(tell_door(app.clone(), now.clone(), port, link.clone()));
+            // Se la porta è già presa (il server è su questo stesso computer) la voce va da sola.
+            let ear = UdpSocket::bind(("127.0.0.1", VOICE_PORT)).await;
+            let voice = ear.ok().map(|ear| tauri::async_runtime::spawn(voice_to_friend(now.clone(), ear)));
+            let over = tokio::select! {
+                _ = game_over(app) => true,
+                _ = now.closed() => false,
+            };
+            // Anche solo per lasciare libera la porta della voce, se adesso tocca a noi ospitare.
+            if let Some(v) = voice {
+                v.abort();
+            }
+            if over {
+                return;
+            }
+        }
+        let invite = lock(&link).as_deref().and_then(|l| Invite::parse(l).ok());
+        let Some(invite) = &invite else {
+            let _ = target.send(Target::Gone);
+            return game_over(app).await;
+        };
+        let _ = target.send(Target::Wait);
+        let search = async {
+            loop {
+                if let Some(port) = own_port(app, invite) {
+                    return Err(port);
+                }
+                if !own_soon(app, invite) {
+                    if let Ok((conn, ..)) = introduce(app, invite, || ()).await {
+                        return Ok(conn);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        };
+        let found = tokio::select! {
+            _ = game_over(app) => return,
+            f = tokio::time::timeout(MOVE_LIMIT, search) => f,
+        };
+        match found {
+            Ok(Ok(new)) => {
+                let _ = target.send(Target::Friend(new.clone()));
+                conn = Some(new);
+            }
+            Ok(Err(port)) => {
+                let _ = target.send(Target::Here(port));
+                // Adesso ospitiamo noi: se si spegne, si ricomincia ad aspettare.
+                while own_port(app, invite).is_some() {
+                    if app.state::<Session>().game().status == "idle" {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            Err(_) => {
+                let _ = target.send(Target::Gone);
+                return game_over(app).await;
+            }
+        }
+    }
+}
+
+/// Dice a chi ospita dove aspetta il nostro gioco, e resta in ascolto: se il link del
+/// server cambia lo si viene a sapere da qui. Un launcher vecchio non capisce, e pazienza.
+async fn tell_door(app: tauri::AppHandle, conn: Connection, port: u16, link: Arc<Mutex<Option<String>>>) {
+    let Ok((mut tx, mut rx)) = conn.open_bi().await else { return };
+    let _ = tx.write_all(&[&[wire::DOOR][..], &port.to_be_bytes()].concat()).await;
+    while let Ok(code) = wire::receive::<_, String>(&mut rx).await {
+        let Ok(new) = Invite::parse(&code) else { continue };
+        *lock(&link) = Some(code.clone());
+        // Anche l'isola se lo ricorda, per la prossima volta.
+        let session = app.state::<Session>();
+        let mut store = session.store();
+        for p in store.profiles.iter_mut().filter(|p| !p.hidden && Invite::parse(&p.invite).is_ok_and(|i| i.token == new.token)) {
+            p.invite = code.clone();
+        }
+        let _ = store.save();
+    }
+}
+
+fn is_invited(server: &Server, invite: &Invite) -> bool {
+    server.relay.as_ref().and_then(|r| r.public().ok()) == Some(invite.host_key)
+}
+
+/// Quel server è acceso qui, e pronto?
+fn own_port(app: &tauri::AppHandle, invite: &Invite) -> Option<u16> {
+    app.state::<Servers>().open().filter(|(s, _)| is_invited(s, invite)).map(|(_, port)| port)
+}
+
+/// Quel server si sta accendendo (o spegnendo) qui: inutile cercarlo in giro.
+fn own_soon(app: &tauri::AppHandle, invite: &Invite) -> bool {
+    let servers = app.state::<Servers>();
+    let id = servers.live().id;
+    !servers.is_off() && servers.server(&id).is_ok_and(|s| is_invited(&s, invite))
+}
+
+/// Chi ospitava passa il server ma vuole restare a giocare: anche il suo gioco avrà una
+/// porta come quella degli amici. Restituisce quale.
+pub async fn stay(app: &tauri::AppHandle, server: &Server) -> Result<u16, String> {
+    let host = app.state::<Session>().store().settings.username.clone();
+    let link = super::invite::of(server, &host)?.code();
+    let door = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+    let port = door.local_addr().map_err(|e| e.to_string())?.port();
+    let (target, looking) = watch::channel(Target::Wait);
+    let tunnel = tauri::async_runtime::spawn(carry(door, looking));
+    let (app, id) = (app.clone(), server.id.clone());
+    tauri::async_runtime::spawn(async move {
+        // Il nostro deve prima finire di spegnersi.
+        while app.state::<Servers>().is_using(&id) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        remain(&app, Some(link), None, port, target).await;
+        tunnel.abort();
+    });
+    Ok(port)
 }
 
 /// Chi ospita entra nel suo server, che sta su questo stesso computer.
@@ -234,6 +385,8 @@ pub async fn enter_own(app: tauri::AppHandle, id: String) -> Result<Profile, Str
     let profile = match own {
         // L'isola da cui è nato, finché è ancora compatibile.
         Some(p) if !p.hidden && p.version == card.version && p.loader == card.loader => p,
+        // Un server affidato: si usa l'isola con cui ci si giocava da ospiti.
+        _ if card.link.as_deref().is_some_and(|l| guest_island(&app, l)) => island_for(&app, &card, card.link.as_deref().unwrap_or_default(), false)?,
         _ => {
             let p = island_for(&app, &card, &format!("mio:{}", server.id), true)?;
             let mut store = servers.store();
@@ -251,10 +404,18 @@ pub async fn enter_own(app: tauri::AppHandle, id: String) -> Result<Profile, Str
     Ok(profile)
 }
 
+/// C'è già un'isola nata da questo invito?
+fn guest_island(app: &tauri::AppHandle, link: &str) -> bool {
+    let token = |l: &str| Invite::parse(l).ok().map(|i| i.token);
+    let wanted = token(link);
+    wanted.is_some() && app.state::<Session>().store().profiles.iter().any(|p| !p.hidden && token(&p.invite) == wanted)
+}
+
 /// L'isola di quel server: quella già fatta, aggiornata, oppure una nuova.
 fn island_for(app: &tauri::AppHandle, card: &Card, code: &str, hidden: bool) -> Result<Profile, String> {
+    // Conta il segreto del server: l'indirizzo cambia quando può passare di mano.
     let same = |other: &str| match (Invite::parse(other), Invite::parse(code)) {
-        (Ok(a), Ok(b)) => a.host_key == b.host_key && a.token == b.token,
+        (Ok(a), Ok(b)) => a.token == b.token,
         _ => other == code,
     };
     let session = app.state::<Session>();
@@ -272,7 +433,7 @@ fn island_for(app: &tauri::AppHandle, card: &Card, code: &str, hidden: bool) -> 
     p.version = card.version.clone();
     p.loader = card.loader.clone();
     p.loader_version = card.loader_version.clone();
-    p.invite = code.to_string();
+    p.invite = card.link.clone().filter(|_| !hidden).unwrap_or_else(|| code.to_string());
     p.hidden = hidden;
     let copy = p.clone();
     if hidden {
@@ -289,7 +450,8 @@ async fn fill_island(app: &tauri::AppHandle, profile: &Profile, card: &Card, sou
     session::with_progress(app, &profile.id, |tracker| async move {
         // Da un modpack arrivano anche le sue impostazioni, ma solo la prima volta.
         if let (Some(url), true, Source::Friend(_)) = (&card.pack, first, &source) {
-            modpack::fetch_url(url).await?.install(&dir, &tracker).await?;
+            // Le mod no: valgono quelle del server, che può averne cambiata qualcuna.
+            modpack::fetch_url(url).await?.install_settings(&dir, &tracker).await?;
         }
         sync_mods(&dir, &card.mods, source, &tracker).await
     })
@@ -299,7 +461,8 @@ async fn fill_island(app: &tauri::AppHandle, profile: &Profile, card: &Card, sou
 }
 
 /// Porta nell'isola le mod che servono e toglie quelle di prima che non servono
-/// più. Le mod aggiunte a mano da chi gioca non si toccano mai.
+/// più. Le mod aggiunte a mano da chi gioca non si toccano, a meno che siano la
+/// stessa mod in un'altra versione: due copie insieme non partono.
 async fn sync_mods(dir: &Path, needs: &[Need], source: Source, tracker: &Arc<Tracker>) -> Result<(), String> {
     let mods = dir.join("mods");
     let list = dir.join(MANAGED);
@@ -308,14 +471,17 @@ async fn sync_mods(dir: &Path, needs: &[Need], source: Source, tracker: &Arc<Tra
     let here = content::hashes(&mods).await;
     let mut items = Vec::new();
     let mut by_hand = Vec::new();
+    let mut ours: HashSet<String> = HashSet::new();
     for need in needs {
         let file = utils::bare_file_name(&need.file)?;
         if !content::is_mod_file(&file) {
             return Err(format!("Il server chiede un file che non è una mod: {}", file));
         }
-        if here.get(&need.sha1).is_some_and(|f| content::is_mod_file(f)) {
+        if let Some(same) = here.get(&need.sha1).filter(|f| content::is_mod_file(f)) {
+            ours.insert(same.clone()); // c'è già, magari con un altro nome
             continue;
         }
+        ours.insert(file.clone());
         match &need.url {
             Some(url) if !is_stranger(need) => items.push(DownloadItem {
                 url: url.clone(),
@@ -346,8 +512,20 @@ async fn sync_mods(dir: &Path, needs: &[Need], source: Source, tracker: &Arc<Tra
             let _ = crate::files::trash(&mods.join(name));
         }
     }
+    drop_doubles(&mods, &ours);
     let names: Vec<&str> = needs.iter().map(|n| n.file.as_str()).collect();
     downloader::write_atomic(&list, serde_json::to_string(&names).unwrap_or_default().as_bytes())
+}
+
+/// Di ogni mod del server resta solo la sua versione: le altre vanno nel cestino.
+fn drop_doubles(mods: &Path, ours: &HashSet<String>) {
+    let here = mod_cards::in_folder(mods);
+    let wanted: HashSet<&str> = here.iter().filter(|(f, _)| ours.contains(f)).map(|(_, c)| c.id()).collect();
+    for (file, card) in &here {
+        if !ours.contains(file) && wanted.contains(card.id()) {
+            let _ = crate::files::trash(&mods.join(file));
+        }
+    }
 }
 
 /// Si fa passare un file da chi ospita, e controlla che sia proprio quello.
@@ -378,26 +556,148 @@ async fn ask_file(conn: &Connection, need: &Need, path: &Path, tracker: &Arc<Tra
 }
 
 /// Il gioco crede di collegarsi a questo computer: noi portiamo tutto di là.
-pub(super) async fn carry(door: TcpListener, conn: Connection) {
+pub(super) async fn carry(door: TcpListener, target: watch::Receiver<Target>) {
     while let Ok((game, _)) = door.accept().await {
-        let conn = conn.clone();
+        let target = target.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = carry_one(game, conn).await;
+            let _ = carry_one(game, target).await;
         });
     }
 }
 
-async fn carry_one(mut game: TcpStream, conn: Connection) -> Result<(), String> {
+async fn carry_one(mut game: TcpStream, mut target: watch::Receiver<Target>) -> Result<(), String> {
     let _ = game.set_nodelay(true);
-    let (mut tx, mut rx) = conn.open_bi().await.map_err(|e| e.to_string())?;
-    tx.write_u8(wire::GAME).await.map_err(|e| e.to_string())?;
-    let (mut from_game, mut to_game) = game.split();
-    tokio::select! {
-        r = tokio::io::copy(&mut from_game, &mut tx) => { r.map_err(|e| e.to_string())?; }
-        r = tokio::io::copy(&mut rx, &mut to_game) => { r.map_err(|e| e.to_string())?; }
+    // Quello che il gioco ha già detto: va ripetuto a chi alla fine lo accoglie.
+    let mut said = Vec::new();
+    loop {
+        let now = target.borrow_and_update().clone();
+        let done = match now {
+            Target::Friend(conn) => match conn.open_bi().await {
+                Ok((mut tx, mut rx)) => {
+                    let _ = tx.write_u8(wire::GAME).await;
+                    let done = through(&mut game, &mut said, &mut rx, &mut tx, true).await;
+                    let _ = tx.finish();
+                    done
+                }
+                Err(_) => false,
+            },
+            Target::Here(port) => match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(mut server) => {
+                    let _ = server.set_nodelay(true);
+                    let (mut rx, mut tx) = server.split();
+                    through(&mut game, &mut said, &mut rx, &mut tx, false).await
+                }
+                Err(_) => false,
+            },
+            Target::Wait => false,
+            Target::Gone => return Ok(()),
+        };
+        if done {
+            return Ok(());
+        }
+        hold(&mut game, &mut said, &mut target).await?;
     }
-    let _ = tx.finish();
+}
+
+/// Fa passare il gioco di là. `false` se dall'altra parte non ha risposto nessuno: il
+/// server sta passando di mano, e il gioco può ancora aspettare. Con `polite` una
+/// chiusura educata è un no (il nome non è quello approvato), non un trasloco.
+async fn through<R, W>(game: &mut TcpStream, said: &mut Vec<u8>, rx: &mut R, tx: &mut W, polite: bool) -> bool
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if tx.write_all(said).await.is_err() {
+        return false;
+    }
+    let (mut from_game, mut to_game) = game.split();
+    let mut buf = vec![0; 16 * 1024];
+    // Finché non arriva la prima risposta si tiene a mente quello che il gioco dice.
+    loop {
+        let mut more = [0; 2048];
+        tokio::select! {
+            got = rx.read(&mut buf) => match got {
+                Ok(n) if n > 0 => {
+                    if to_game.write_all(&buf[..n]).await.is_err() {
+                        return true;
+                    }
+                    break;
+                }
+                Ok(_) => return polite,
+                Err(_) => return false,
+            },
+            got = from_game.read(&mut more) => match got {
+                Ok(n) if n > 0 => {
+                    if said.len() < 64 * 1024 {
+                        said.extend(&more[..n]);
+                    }
+                    if tx.write_all(&more[..n]).await.is_err() {
+                        return false;
+                    }
+                }
+                _ => return true, // il gioco se n'è andato
+            },
+        }
+    }
+    tokio::select! {
+        _ = tokio::io::copy(&mut from_game, tx) => {}
+        _ = tokio::io::copy(rx, &mut to_game) => {}
+    }
+    true
+}
+
+/// Tiene il gioco sulla schermata di caricamento finché non cambia qualcosa.
+async fn hold(game: &mut TcpStream, said: &mut Vec<u8>, target: &mut watch::Receiver<Target>) -> Result<(), String> {
+    let (mut asked, mut answered) = (0u32, 0u32);
+    let mut late = Vec::new();
+    let mut buf = [0; 1024];
+    let mut tick = tokio::time::interval(PATIENCE);
+    let gone = || "il gioco se n'è andato".to_string();
+    loop {
+        let entering = match wire::who_enters(said) {
+            Entering::Login(_) => true,
+            Entering::More => false,
+            _ => return Err(gone()), // guardava soltanto se era acceso
+        };
+        tokio::select! {
+            changed = target.changed() => {
+                changed.map_err(|_| gone())?;
+                break;
+            }
+            got = game.read(&mut buf) => {
+                let n = got.ok().filter(|n| *n > 0).ok_or_else(gone)?;
+                if entering {
+                    late.extend(&buf[..n]);
+                    answered += take_answers(&mut late)?;
+                } else {
+                    said.extend(&buf[..n]);
+                }
+            }
+            _ = tick.tick(), if entering => {
+                asked += 1;
+                game.write_all(&wire::wait_question(asked as u8)).await.map_err(|_| gone())?;
+            }
+        }
+    }
+    // Il server nuovo non deve sentire le risposte alle nostre domande.
+    while answered < asked {
+        let n = tokio::time::timeout(Duration::from_secs(10), game.read(&mut buf)).await.map_err(|_| gone())?;
+        let n = n.ok().filter(|n| *n > 0).ok_or_else(gone)?;
+        late.extend(&buf[..n]);
+        answered += take_answers(&mut late)?;
+    }
+    said.extend(late);
     Ok(())
+}
+
+/// Toglie le risposte intere e dice quante erano.
+fn take_answers(data: &mut Vec<u8>) -> Result<u32, String> {
+    let mut n = 0;
+    while let Some(answer) = wire::wait_answer(data) {
+        data.drain(..answer.map_err(|_| "il gioco ha detto altro".to_string())?);
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// L'altra metà della chat vocale.
@@ -423,6 +723,55 @@ pub(super) async fn voice_to_friend(conn: Connection, socket: UdpSocket) {
 mod tests {
     use super::*;
 
+    /// Il gioco arriva mentre il server passa di mano: aspetta, riceve le domande "un
+    /// attimo", e alla fine entra nel server nuovo come se niente fosse.
+    #[test]
+    fn the_game_waits_for_the_new_host() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = door.local_addr().unwrap();
+            let (target, looking) = watch::channel(Target::Wait);
+            tokio::spawn(async move {
+                let (game, _) = door.accept().await.unwrap();
+                carry_one(game, looking).await
+            });
+            let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+
+            let mut game = TcpStream::connect(at).await.unwrap();
+            let hello = wire::tests::hello(3, "Ricky");
+            game.write_all(&hello).await.unwrap();
+            // La prima domanda arriva subito; il gioco risponde "non capisco"
+            let mut question = vec![0; wire::wait_question(1).len()];
+            game.read_exact(&mut question).await.unwrap();
+            assert_eq!(question, wire::wait_question(1));
+            game.write_all(&[3, 2, 1, 0]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Un server che non risponde (si sta spegnendo) non deve far cadere il gioco
+            let closing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            target.send(Target::Here(closing.local_addr().unwrap().port())).unwrap();
+            drop(closing.accept().await.unwrap());
+            game.read_exact(&mut question).await.unwrap();
+            game.write_all(&[3, 2, 1, 0]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            target.send(Target::Here(port)).unwrap();
+            let (mut inside, _) = server.accept().await.unwrap();
+            let mut heard = vec![0; hello.len()];
+            inside.read_exact(&mut heard).await.unwrap();
+            assert_eq!(heard, hello, "il server nuovo sente solo il saluto");
+            inside.write_all(b"benvenuto").await.unwrap();
+            let mut said = [0; 9];
+            game.read_exact(&mut said).await.unwrap();
+            assert_eq!(&said, b"benvenuto");
+            game.write_all(b"gioco").await.unwrap();
+            let mut heard = [0; 5];
+            inside.read_exact(&mut heard).await.unwrap();
+            assert_eq!(&heard, b"gioco");
+        });
+    }
+
     #[test]
     fn only_our_mods_are_replaced() {
         let dir = std::env::temp_dir().join(format!("novacraft-visita-{}", std::process::id()));
@@ -445,6 +794,23 @@ mod tests {
         sync(vec![b.clone()]).unwrap();
         assert!(!island.join("mods/a.jar").exists() && island.join("mods/b.jar").is_file());
         assert_eq!(std::fs::read(island.join("mods/mia.jar")).unwrap(), b"mia");
+        // La stessa mod in un'altra versione, aggiornata nell'isola: resta quella del server
+        let jar = |id: &str, version: &str| {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, format!(r#"{{"id":"{}","version":"{}"}}"#, id, version).as_bytes()).unwrap();
+            zip.finish().unwrap().into_inner()
+        };
+        std::fs::write(island.join("mods/iris-2.jar"), jar("iris", "2")).unwrap();
+        std::fs::write(island.join("mods/altra.jar"), jar("altra", "1")).unwrap();
+        let iris = need("iris-1.jar", &jar("iris", "1"));
+        sync(vec![iris.clone()]).unwrap();
+        assert!(island.join("mods/iris-1.jar").is_file() && !island.join("mods/iris-2.jar").exists());
+        assert!(island.join("mods/altra.jar").is_file() && island.join("mods/mia.jar").is_file());
+        // E se quella giusta c'è già con un altro nome, non si tocca
+        std::fs::rename(island.join("mods/iris-1.jar"), island.join("mods/rinominata.jar")).unwrap();
+        sync(vec![iris]).unwrap();
+        assert!(island.join("mods/rinominata.jar").is_file());
         // Un nome che prova a uscire dalla cartella, o un file che non è una mod
         assert!(sync(vec![Need { file: "../fuori.jar".into(), ..b.clone() }]).is_err());
         assert!(sync(vec![Need { file: "virus.exe".into(), ..b.clone() }]).is_err());

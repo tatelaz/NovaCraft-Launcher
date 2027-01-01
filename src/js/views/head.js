@@ -9,7 +9,7 @@ export function head(title, ...tools) {
   const menu = h('div.menu', { hidden: true, role: 'listbox', 'aria-label': 'Scegli un’isola' });
   const draw = () => {
     const p = active();
-    fill(chip, thumbInto(h('img', { alt: '' }), p.biome, p.seed), h('b', p.name), ico('down'));
+    fill(chip, thumbInto(h('img', { alt: '' }), p.biome, p.seed, p), h('b', p.name), ico('down'));
   };
   const close = () => (menu.hidden = true);
   chip.addEventListener('click', (e) => {
@@ -18,7 +18,7 @@ export function head(title, ...tools) {
     if (menu.hidden) return;
     fill(menu, islands().map((p) =>
       h('button', { type: 'button', role: 'option', 'aria-selected': String(p.id === state.active), onclick: () => { close(); select(p.id).catch(failed('Isola non selezionata')); } },
-        thumbInto(h('img', { alt: '' }), p.biome, p.seed), h('b', p.name), h('small', p.version))));
+        thumbInto(h('img', { alt: '' }), p.biome, p.seed, p), h('b', p.name), h('small', p.version))));
     document.addEventListener('click', close, { once: true });
   });
   draw();

@@ -30,6 +30,22 @@ pub struct Invite {
     pub name: String,
 }
 
+/// L'invito di un server: legato alla sua chiave se può passare di mano, se no a questo launcher.
+pub fn of(server: &super::store::Server, host: &str) -> Result<Invite, String> {
+    Ok(Invite {
+        host_key: match &server.relay {
+            Some(r) => r.public()?,
+            None => super::link::public_key()?,
+        },
+        token: server.token_bytes(),
+        biome: server.biome.clone(),
+        seed: server.seed,
+        version: server.version.clone(),
+        host: host.to_string(),
+        name: server.name.clone(),
+    })
+}
+
 impl Invite {
     pub fn code(&self) -> String {
         let mut out = vec![FORMAT];

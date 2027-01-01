@@ -4,8 +4,9 @@
 // in secondo piano, in un'altra schermata o mentre si gioca, qui non gira nulla.
 
 import { Engine } from './world/engine.js';
+import { invoke } from './api.js';
 import { BIOMES } from './world/islands.js';
-import { PLAYER_SCALE } from './world/player.js';
+import { islandOf, isReady, keyOf, load } from './world/lands.js';
 import { currentPhase, SKIES, Sky } from './world/sky.js';
 import { defaultSkin, isSlim } from './world/skin.js';
 
@@ -93,9 +94,17 @@ class Scene {
 
   /** Mostra l'isola di un profilo. Cambiandola, il giocatore salta e il mondo gli cambia sotto i piedi. */
   show(profile, { instant = false } = {}) {
-    const same = this.profile && this.profile.biome === profile.biome && this.profile.seed === profile.seed;
+    if (this.building) return; // si sta costruendo: comanda chi costruisce
+    // Il terreno fatto da chi gioca sta sul disco: la prima volta va letto.
+    this.wanted = keyOf(profile);
+    if (!isReady(profile)) {
+      const { wanted } = this;
+      load(profile, invoke).then(() => this.wanted === wanted && this.show(profile, { instant }));
+      return;
+    }
+    const same = this.profile && keyOf(this.profile) === keyOf(profile);
     // Una copia: se l'originale cambiasse, il confronto qui sopra non se ne accorgerebbe.
-    this.profile = { biome: profile.biome, seed: profile.seed };
+    this.profile = { biome: profile.biome, seed: profile.seed, id: profile.id, land: profile.land };
     if (same || !this.engine) return this.refreshPhase();
     if (instant || !this.engine.baked || !this.home) return this.#land();
     this.swap = { t: performance.now(), done: false };
@@ -106,8 +115,55 @@ class Scene {
   #land() {
     this.swap = null;
     this.refreshPhase();
-    this.engine.setIsland(this.profile.biome, this.profile.seed);
+    this.#change();
     this.wake();
+  }
+
+  #change() {
+    this.engine.setIsland(() => islandOf(this.profile), keyOf(this.profile));
+  }
+
+  // ---------- Costruire ----------
+
+  /**
+   * Da adesso il mouse costruisce: `hover(colpito)` mentre si muove, `click(colpito, destro)`
+   * quando si preme. Trascinando si gira l'isola, con la rotella ci si avvicina.
+   */
+  startBuilding(hands) {
+    this.building = hands;
+    this.engine.calm = true;
+    document.body.classList.add('building');
+    this.wake();
+  }
+
+  /** Mostra l'isola com'è adesso, mentre la si costruisce. */
+  setDraft(island) {
+    this.engine.setIsland(() => island, null, true);
+    this.wake();
+    // Appena ci si ferma un attimo, la si ridisegna con le luci fatte bene.
+    clearTimeout(this.polish);
+    this.polish = setTimeout(() => {
+      if (!this.building) return;
+      this.engine.setIsland(() => island, null);
+      this.wake();
+    }, 700);
+  }
+
+  stopBuilding() {
+    this.building = null;
+    this.profile = null; // al prossimo `show` si ridisegna quella vera
+    Object.assign(this.engine, { calm: false, mark: null, zoom: 1, pan: [0, 0, 0] });
+    document.body.classList.remove('building');
+    this.wake();
+  }
+
+  mark(cell, colour) {
+    this.engine.mark = cell && { cell, colour };
+    this.wake();
+  }
+
+  #pick(e) {
+    return this.engine.pick(e.clientX / innerWidth, e.clientY / innerHeight);
   }
 
   /** Avanzamento della costruzione, da 0 a 1; `null` = isola completa. */
@@ -177,7 +233,7 @@ class Scene {
     people.forEach((p, i) => {
       const el = this.tags.children[i] || this.tags.appendChild(document.createElement('span'));
       if (el.textContent !== p.name) el.textContent = p.name;
-      const [x, y] = engine.project([p.at[0], p.at[1] + 2.28 * PLAYER_SCALE, p.at[2]]);
+      const [x, y] = engine.project([p.at[0], p.at[1] + 2.28 * engine.baked.size, p.at[2]]);
       el.style.transform = `translate(-50%, -100%) translate(${(x * innerWidth).toFixed(1)}px, ${(y * innerHeight).toFixed(1)}px)`;
     });
   }
@@ -210,7 +266,8 @@ class Scene {
     const bottom = (this.off > 0.5 ? 40 : 168) / h;
     const room = 1 - top - bottom;
     this.engine.frame = {
-      island: [x + 0.02 * this.off, top + room / 2, Math.min(0.6, (w * 0.62) / w), room * 0.99],
+      // Un'isola larga non deve uscire dal bordo destro.
+      island: [x + 0.02 * this.off, top + room / 2, Math.min(0.6, (1 - x - 0.02 * this.off) * 1.96), room * 0.99],
       player: [x, 0.53, 0.4, 0.5],
     };
   }
@@ -249,7 +306,7 @@ class Scene {
           this.build = Math.max(0.0, 1 - t / 260);
           if (t >= 260) {
             this.swap.done = true;
-            engine.setIsland(this.profile.biome, this.profile.seed);
+            this.#change();
             this.refreshPhase();
           }
         } else {
@@ -305,9 +362,22 @@ class Scene {
     if (!engine?.baked) return null;
     const [x, y, z] = engine.baked.spawn;
     const [cx, bottom] = engine.project([x, y, z]);
-    const [, top] = engine.project([x, y + 2.05 * PLAYER_SCALE, z]);
+    const [, top] = engine.project([x, y + 2.05 * engine.baked.size, z]);
     const tall = (bottom - top) * innerHeight;
     return { x: cx * innerWidth, top: top * innerHeight, bottom: bottom * innerHeight, half: tall * 0.3 };
+  }
+
+  /** Con Maiusc (o la rotella premuta) l'isola si sposta invece di girare. */
+  #slide(e) {
+    const { engine } = this;
+    const k = (engine.baked.n / innerHeight / engine.zoom) * 1.25;
+    const [dx, dy] = [(e.clientX - this.last) * k, (e.clientY - this.lastY) * k];
+    const max = engine.baked.n / 2;
+    const clamp = (v) => Math.max(-max, Math.min(max, v));
+    engine.pan = [clamp(engine.pan[0] - Math.cos(engine.yaw) * dx), clamp(engine.pan[1] + dy), clamp(engine.pan[2] + Math.sin(engine.yaw) * dx)];
+    this.last = e.clientX;
+    this.lastY = e.clientY;
+    this.wake();
   }
 
   #overPlayer(e) {
@@ -318,6 +388,14 @@ class Scene {
   #pointer() {
     const { canvas } = this;
     let start = null;
+    canvas.addEventListener('wheel', (e) => {
+      if (!this.building) return;
+      this.engine.zoom = Math.max(1, Math.min(5, this.engine.zoom * Math.exp(-e.deltaY * 0.0014)));
+      if (this.engine.zoom === 1) this.engine.pan = [0, 0, 0];
+      this.wake();
+    }, { passive: true });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    canvas.addEventListener('pointerleave', () => this.building && this.building.hover(null));
     canvas.addEventListener('pointerdown', (e) => {
       if (!this.engine) return;
       start = { x: e.clientX, y: e.clientY, player: this.#overPlayer(e) };
@@ -328,6 +406,8 @@ class Scene {
       this.wake();
     });
     canvas.addEventListener('pointermove', (e) => {
+      if (!this.dragging && this.building) return void this.building.hover(this.#pick(e));
+      if (this.building && (e.shiftKey || e.buttons & 4)) return this.#slide(e);
       if (!this.dragging) {
         canvas.classList.toggle('on-player', !!this.#overPlayer(e) && this.view === 'island');
         return;
@@ -342,7 +422,9 @@ class Scene {
       if (!this.dragging) return;
       this.dragging = false;
       const still = start && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 5;
-      if (still && start.player && this.view === 'island') this.onPlayerClick?.();
+      if (this.building) {
+        if (still) this.building.click(this.#pick(e), e.button === 2 || e.ctrlKey);
+      } else if (still && start.player && this.view === 'island') this.onPlayerClick?.();
       start = null;
       this.wake();
     };
@@ -372,14 +454,15 @@ let painter = null;
 let queue = Promise.resolve();
 
 /** Una miniatura dell'isola (immagine), disegnata una volta e poi ricordata. */
-export function thumbnail(biome, seed) {
+export function thumbnail(biome, seed, owner) {
+  const look = { biome, seed, id: owner?.id, land: owner?.land || 0 };
   const phase = scene.phase || 'day';
   const own = BIOMES[biome]?.sky;
   const light = own || (phase === 'nether' || phase === 'end' ? 'day' : phase);
-  const key = `${biome}:${seed}:${light}`;
+  const key = `${keyOf(look)}:${light}`;
   if (!thumbs.has(key)) {
     // Una alla volta, lasciando respirare l'interfaccia fra l'una e l'altra.
-    const job = queue.then(() => new Promise((r) => setTimeout(r, 0))).then(() => paint(biome, seed, light));
+    const job = queue.then(() => new Promise((r) => setTimeout(r, 0))).then(() => load(look, invoke)).then(() => paint(look, light));
     queue = job.catch(() => {});
     thumbs.set(key, job);
     job.catch(() => thumbs.delete(key));
@@ -387,7 +470,7 @@ export function thumbnail(biome, seed) {
   return thumbs.get(key);
 }
 
-function paint(biome, seed, light) {
+function paint(look, light) {
   if (!painter) {
     painter = { canvas: document.createElement('canvas') };
     painter.engine = new Engine(painter.canvas);
@@ -398,8 +481,8 @@ function paint(biome, seed, light) {
   }
   clearTimeout(painter.timer);
   painter.engine.phase = light;
-  painter.engine.biome = null;
-  painter.engine.setIsland(biome, seed);
+  // In piccolo le ombre fatte alla svelta non si notano, e un mondo vero è grande.
+  painter.engine.setIsland(() => islandOf(look), null, !!look.land);
   painter.engine.render(0);
   return new Promise((resolve, reject) => {
     painter.canvas.toBlob((blob) => {
@@ -414,12 +497,13 @@ function paint(biome, seed, light) {
   });
 }
 
-/** Riempie un <img> con la miniatura di un'isola. */
-export function thumbInto(img, biome, seed) {
-  img.dataset.want = `${biome}:${seed}`;
-  thumbnail(biome, seed).then(
+/** Riempie un <img> con la miniatura di un'isola. `owner` è l'isola, se può avere un terreno suo. */
+export function thumbInto(img, biome, seed, owner) {
+  const want = keyOf({ biome, seed, id: owner?.id, land: owner?.land || 0 });
+  img.dataset.want = want;
+  thumbnail(biome, seed, owner).then(
     (url) => {
-      if (img.dataset.want === `${biome}:${seed}`) img.src = url;
+      if (img.dataset.want === want) img.src = url;
     },
     () => {}
   );

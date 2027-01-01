@@ -89,6 +89,96 @@ fn avvia_il_gioco() {
     });
 }
 
+/// Rompe un'isola apposta e guarda se il dottore la fa ripartire da solo:
+/// `NOVACRAFT_PROVA=fabric@1.20 NOVACRAFT_GUASTO=sodium@<codice>,iris@<codice> cargo test --lib ripara_da_solo -- --ignored --nocapture`
+///
+/// Ogni voce è un progetto di Modrinth e il codice di una sua versione, messa senza controlli;
+/// `NOVACRAFT_TOGLI=fabric-api` toglie i file che cominciano così.
+#[test]
+#[ignore = "avvia Minecraft davvero, più volte"]
+fn ripara_da_solo() {
+    use super::doctor::{self, Case, Cure, Next};
+    assert!(option_env!("NOVACRAFT_DATA").is_some(), "serve NOVACRAFT_DATA, per non toccare i dati veri");
+    let what = std::env::var("NOVACRAFT_PROVA").expect("manca NOVACRAFT_PROVA");
+    let (loader, version) = what.split_once('@').expect("caricatore@versione");
+    let name = std::env::var("NOVACRAFT_CARTELLA").unwrap_or_else(|_| format!("guasto-{}", what));
+    let mut profile = Profile { loader: loader.into(), version: version.into(), dir: format!("instances/{}", utils::safe_file_stem(&name)), ..Profile::default() };
+    let dir = profile.game_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("mods")).unwrap();
+    std::fs::write(dir.join("options.txt"), "pauseOnLostFocus:false\nsoundCategory_master:0.0\nonboardAccessibility:false\n").unwrap();
+    tauri::async_runtime::block_on(async {
+        for item in std::env::var("NOVACRAFT_GUASTO").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+            let (slug, number) = item.split_once('@').unwrap_or((item, ""));
+            if number.is_empty() {
+                let done = modrinth::install(&dir, "mod", slug, profile.loader(), version).await.unwrap();
+                println!("MESSA {:?}", done.installed);
+                continue;
+            }
+            // Il codice della versione: il numero da solo può valere per più caricatori.
+            let url = format!("https://api.modrinth.com/v2/version/{}", number);
+            let v: modrinth::Version = super::downloader::get_json(&url, "Modrinth").await.unwrap();
+            println!("MESSA {}", modrinth::download_version(&v, &dir.join("mods")).await.unwrap());
+        }
+        for start in std::env::var("NOVACRAFT_TOGLI").unwrap_or_default().split(',').filter(|s| !s.is_empty()) {
+            for e in std::fs::read_dir(dir.join("mods")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(start)) {
+                println!("TOLTA {:?}", e.file_name());
+                std::fs::remove_file(e.path()).unwrap();
+            }
+        }
+        let base = utils::get_novacraft_dir();
+        let (mut cure, mut ram_mb, mut thorough) = (Cure::default(), std::env::var("NOVACRAFT_RAM").ok().and_then(|r| r.parse().ok()).unwrap_or(2048), false);
+        for round in 1.. {
+            let ready = install::prepare(&profile, &Tracker::new(), thorough).await.unwrap();
+            let mut args = build_command(&LaunchSpec {
+                base_dir: &base,
+                game_dir: &dir,
+                vanilla: &ready.vanilla,
+                loader: ready.loader.as_ref(),
+                username: "Prova",
+                ram_mb,
+                world: None,
+                join: None,
+            })
+            .unwrap();
+            args.extend(["--width", "640", "--height", "360"].map(String::from));
+            let (outcome, log) = watch(&ready.java, &args, &dir);
+            println!("GIRO {} {}", round, outcome);
+            std::fs::write(dir.join(format!("giro{}.log", round)), log.join("\n")).unwrap();
+            if outcome.starts_with("OK") {
+                println!("ESITO GUARITO dopo {} giri: {:#?}", round, cure.said);
+                return;
+            }
+            let report = std::fs::read_dir(dir.join("crash-reports")).into_iter().flatten().flatten().max_by_key(|e| e.metadata().unwrap().modified().unwrap());
+            let case = Case {
+                dir: &dir,
+                loader: profile.loader(),
+                version,
+                report: report.and_then(|r| std::fs::read_to_string(r.path()).ok()),
+                log,
+                playing: false,
+                server: false,
+                ram_mb,
+                system_ram_mb: utils::system_ram_mb(),
+                pinned: false,
+            };
+            let next = doctor::treat(&case, &mut cure).await;
+            println!("CURA {:?}: {:?}", next, cure.said.last());
+            let _ = std::fs::remove_dir_all(dir.join("crash-reports"));
+            thorough = next == Some(Next::Repair);
+            match next {
+                None => {
+                    cure.take_back(&dir);
+                    panic!("ESITO NON GUARITO: {:#?}", cure.said);
+                }
+                Some(Next::Ram(mb)) => ram_mb = mb,
+                Some(Next::Unpin) => profile.loader_version.clear(),
+                _ => {}
+            }
+        }
+    });
+}
+
 fn watch(java: &str, args: &[String], dir: &Path) -> (String, Vec<String>) {
     let stay: u64 = std::env::var("NOVACRAFT_RESTA").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     let started = Instant::now();
@@ -113,13 +203,20 @@ fn watch(java: &str, args: &[String], dir: &Path) -> (String, Vec<String>) {
     }
     let mut log = Vec::new();
     let mut ready: Option<Instant> = None;
+    let mut doomed: Option<Instant> = None;
     loop {
         // Una riga alla volta, senza mai restare qui oltre i tempi limite.
         if let Ok(line) = rx.recv_timeout(Duration::from_millis(200)) {
             if ready.is_none() && READY.iter().any(|s| line.contains(s)) {
                 ready = Some(Instant::now());
             }
+            if doomed.is_none() && super::session::is_doomed(&line) {
+                doomed = Some(Instant::now());
+            }
             log.push(line);
+        }
+        if doomed.is_some_and(|d| d.elapsed().as_millis() > 1500) {
+            let _ = child.kill();
         }
         let secs = started.elapsed().as_secs_f32();
         if let Ok(Some(status)) = child.try_wait() {

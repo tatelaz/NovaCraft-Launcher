@@ -1,4 +1,5 @@
 mod commands;
+mod copies;
 mod files;
 mod minecraft;
 mod report;
@@ -61,6 +62,15 @@ pub fn run() {
                     tokio::time::sleep(Duration::from_secs(20)).await;
                     report::flush().await;
                 });
+                // I server condivisi con gli amici si tengono in pari da soli.
+                let friends = app.clone();
+                tauri::async_runtime::spawn(async move { server::relay::follow_all(&friends) });
+                // Le copie dei mondi giocati quando non se n'era ancora fatta una.
+                let quiet = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(15));
+                    session::copy_worlds(&quiet);
+                });
                 // La finestra nasce nascosta e la mostra la pagina quando è pronta;
                 // se la pagina avesse un problema, dopo qualche secondo si mostra comunque.
                 std::thread::sleep(Duration::from_secs(5));
@@ -102,6 +112,13 @@ pub fn run() {
             commands::modpack_install,
             commands::world_list,
             commands::world_backup,
+            commands::world_copies,
+            commands::world_restore,
+            commands::world_restore_undo,
+            commands::land_cut,
+            commands::land_get,
+            commands::land_save,
+            commands::world_atlas,
             commands::shot_list,
             commands::shot_remove,
             commands::undo_remove,
@@ -128,6 +145,9 @@ pub fn run() {
             server::commands::server_restore,
             server::commands::server_start,
             server::commands::server_stop,
+            server::commands::server_keeper,
+            server::commands::server_pass,
+            server::commands::relay_accept,
             server::commands::server_enter,
             server::commands::server_command,
             server::commands::server_log,

@@ -246,16 +246,18 @@ async fn post<T: serde::de::DeserializeOwned>(path: &str, body: serde_json::Valu
 /// Quali progetti ci sono già in una cartella: li riconosce dall'impronta dei
 /// file, qualunque nome abbiano. Senza internet la lista è vuota.
 async fn installed_projects(dir: &Path) -> HashMap<String, String> {
+    installed_versions(dir).await.into_iter().map(|(file, v)| (v.project_id, file)).collect()
+}
+
+/// Che versione è ogni file di una cartella, per quelli che Modrinth conosce.
+async fn installed_versions(dir: &Path) -> HashMap<String, Version> {
     let hashes = content::hashes(dir).await;
     if hashes.is_empty() {
         return HashMap::new();
     }
     let body = serde_json::json!({ "hashes": hashes.keys().collect::<Vec<_>>(), "algorithm": "sha1" });
     let found: HashMap<String, Version> = post("version_files", body).await.unwrap_or_default();
-    found
-        .into_iter()
-        .filter_map(|(hash, v)| hashes.get(&hash).map(|name| (v.project_id, name.clone())))
-        .collect()
+    found.into_iter().filter_map(|(hash, v)| hashes.get(&hash).map(|name| (name.clone(), v))).collect()
 }
 
 /// Quello che Modrinth sa di un file.
@@ -531,6 +533,164 @@ async fn install_mod_tree(
     }
     report.warnings.extend(plan.warnings);
     Ok(())
+}
+
+/// Modrinth risponde? Senza, una mod "introvabile" potrebbe solo essere irraggiungibile.
+pub async fn is_reachable() -> bool {
+    for wait in [0, 2, 5] {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        let asked = http_client().get(format!("{}/tag/loader", API)).timeout(std::time::Duration::from_secs(10)).send().await;
+        if asked.is_ok_and(|r| r.status().is_success()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Un cambio di versione fatto per rimettere d'accordo le mod.
+pub struct Swap {
+    /// Che cosa è cambiato, da raccontare: "Iris 1.6.4 al posto della 1.6.11".
+    pub said: String,
+    /// Il file vecchio nel cestino del launcher.
+    pub old: String,
+    /// I file arrivati al suo posto (la mod e ciò che le serve).
+    pub new: Vec<PathBuf>,
+}
+
+/// Le coppie di mod che insieme non partono si sistemano cambiando versione a una
+/// delle due. Serve ai modpack pubblicati con mod incompatibili, e dopo un crash.
+///
+/// `sure` tiene solo i conti di Fabric e Quilt, che sono esatti: su un modpack per
+/// Forge che funziona già non si tocca niente per un dubbio.
+pub async fn make_peace(game_dir: &Path, loader: Loader, game_version: &str, sure: bool) -> Vec<Swap> {
+    let mods_dir = game_dir.join("mods");
+    let waiting = Waiting::new();
+    let mut swaps = Vec::new();
+    let mut hopeless: HashSet<(String, String)> = HashSet::new();
+    let mut versions: Option<HashMap<String, Version>> = None;
+    for _ in 0..16 {
+        let here = needs::in_folder(&mods_dir);
+        let cards: Vec<&Card> = here.iter().map(|(_, c)| c).collect();
+        let pair = |c: &needs::Clash| (cards[c.who].id().to_string(), cards[c.about].id().to_string());
+        let found = needs::clashes(&cards, 0);
+        let Some(clash) = found.iter().find(|c| !(sure && cards[c.who].is_forge()) && !hopeless.contains(&pair(c))) else { break };
+        if versions.is_none() {
+            versions = Some(installed_versions(&mods_dir).await);
+        }
+        let known = versions.as_ref().expect("appena lette");
+        // Prima si prova a cambiare chi si lamenta, poi l'altra.
+        let mut done = None;
+        'search: for i in [clash.who, clash.about] {
+            let (file, card) = &here[i];
+            let Some(now) = known.get(file) else { continue };
+            let others: Vec<Card> = here.iter().filter(|(f, _)| f != file).map(|(_, c)| c.clone()).collect();
+            let installed: HashMap<String, String> =
+                known.iter().filter(|(f, _)| *f != file).map(|(f, v)| (v.project_id.clone(), f.clone())).collect();
+            for v in other_versions(now, None, loader, game_version).await {
+                if let Ok(Some(plan)) = plan(&v, loader, game_version, &others, &installed, &waiting, false).await {
+                    done = Some((file.clone(), card.title(), plan));
+                    break 'search;
+                }
+            }
+        }
+        let placed = done.and_then(|(file, before, plan)| {
+            let first = plan.picked.first()?;
+            let after = first.card.as_ref().map_or(first.version.version_number.clone(), Card::title);
+            let old = files::trash(&mods_dir.join(&file)).ok()?;
+            let new: Vec<PathBuf> = plan.picked.iter().filter(|p| waiting.place(&p.file, &mods_dir).is_ok()).map(|p| mods_dir.join(&p.file)).collect();
+            Some(Swap { said: format!("{} al posto di {}", after, before), old, new })
+        });
+        match placed {
+            Some(swap) => {
+                swaps.push(swap);
+                versions = None; // sono cambiati i file
+            }
+            None => drop(hopeless.insert(pair(clash))),
+        }
+    }
+    if !swaps.is_empty() {
+        loader::mods_changed(loader, game_version);
+    }
+    swaps
+}
+
+/// Il progetto di Modrinth che contiene la mod chiamata così dalle altre.
+/// Quasi sempre il nome è lo stesso; se no si cerca, e poi si controlla nel file.
+pub async fn install_by_mod_id(game_dir: &Path, id: &str, name: &str, loader: Loader, game_version: &str) -> Result<Vec<PathBuf>, String> {
+    /// I nomi che nei messaggi d'errore sono diversi da quelli dei progetti.
+    const ALIASES: [(&str, &str); 6] = [
+        ("fabric", "fabric-api"),
+        ("cloth-config2", "cloth-config"),
+        ("cloth_config", "cloth-config"),
+        ("yet_another_config_lib_v3", "yacl"),
+        ("kotlinforforge", "kotlin-for-forge"),
+        ("quilted_fabric_api", "qsl"),
+    ];
+    let clean = |s: &str| s.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>();
+    let mut tries: Vec<String> = Vec::new();
+    let mut add = |s: String| {
+        if !s.is_empty() && !tries.contains(&s) {
+            tries.push(s);
+        }
+    };
+    if let Some((_, slug)) = ALIASES.iter().find(|(i, _)| *i == id) {
+        add(slug.to_string());
+    }
+    if id.starts_with("fabric-") && id.rsplit('-').next().is_some_and(|v| v.starts_with('v')) {
+        add("fabric-api".into()); // un suo pezzo, come "fabric-resource-loader-v0"
+    }
+    add(id.to_string());
+    add(id.replace('_', "-"));
+    for query in [id, name] {
+        let found = search("mod", query, loader, Some(game_version), "relevance", 0, false).await;
+        for hit in found.map(|f| f.hits).unwrap_or_default().into_iter().take(6) {
+            // Solo quelli che si chiamano allo stesso modo: mai una mod a caso.
+            if [clean(&hit.slug), clean(&hit.title)].iter().any(|n| *n == clean(id) || *n == clean(name)) {
+                add(hit.project_id);
+            }
+        }
+    }
+    let mods_dir = game_dir.join("mods");
+    for project in tries {
+        let Ok(report) = install(game_dir, "mod", &project, loader, game_version).await else { continue };
+        let new: Vec<PathBuf> = report.installed.iter().map(|f| mods_dir.join(f)).collect();
+        let right = new.first().is_some_and(|f| [needs::read(f), needs::read_forge(f)].into_iter().flatten().any(|c| c.answers_to(id)) || project == "fabric-api");
+        if right {
+            return Ok(new);
+        }
+        for file in new {
+            let _ = files::trash(&file);
+        }
+    }
+    Err(format!("Non trovo la mod {}", if name.is_empty() { id } else { name }))
+}
+
+/// Un'altra versione di una mod che da sola fa chiudere il gioco: prima le più
+/// nuove di quella che c'è, poi le più vecchie, saltando quelle già provate.
+pub async fn swap_version(game_dir: &Path, file: &str, loader: Loader, game_version: &str, tried: &mut HashSet<String>) -> Option<Swap> {
+    let mods_dir = game_dir.join("mods");
+    let known = installed_versions(&mods_dir).await;
+    let now = known.get(file)?;
+    tried.insert(now.id.clone());
+    let here = needs::in_folder(&mods_dir);
+    let before = here.iter().find(|(f, _)| f == file).map_or(file.to_string(), |(_, c)| c.title());
+    let others: Vec<Card> = here.iter().filter(|(f, _)| f != file).map(|(_, c)| c.clone()).collect();
+    let installed: HashMap<String, String> =
+        known.iter().filter(|(f, _)| *f != file).map(|(f, v)| (v.project_id.clone(), f.clone())).collect();
+    let waiting = Waiting::new();
+    for v in other_versions(now, None, loader, game_version).await {
+        if !tried.insert(v.id.clone()) {
+            continue;
+        }
+        let Ok(Some(plan)) = plan(&v, loader, game_version, &others, &installed, &waiting, false).await else { continue };
+        let first = plan.picked.first()?;
+        let after = first.card.as_ref().map_or(first.version.version_number.clone(), Card::title);
+        let old = files::trash(&mods_dir.join(file)).ok()?;
+        let new = plan.picked.iter().filter(|p| waiting.place(&p.file, &mods_dir).is_ok()).map(|p| mods_dir.join(&p.file)).collect();
+        loader::mods_changed(loader, game_version);
+        return Some(Swap { said: format!("{} al posto di {}", after, before), old, new });
+    }
+    None
 }
 
 /// Le mod che mostrano gli shader: Iris con Sodium, o i loro gemelli per Forge.

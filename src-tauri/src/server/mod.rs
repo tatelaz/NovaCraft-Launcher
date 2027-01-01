@@ -4,6 +4,7 @@ pub mod commands;
 pub mod invite;
 pub mod link;
 pub mod names;
+pub mod relay;
 pub mod run;
 pub mod setup;
 pub mod skins;

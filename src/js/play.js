@@ -4,7 +4,7 @@ import { invoke, isMac, listen, openWeb } from './api.js';
 import { loaderName } from './loaders.js';
 import { scene } from './scene.js';
 import { active, emit, reloadStore, state } from './state.js';
-import { button, bytes, confirm, dialog, duration, explain, failed, h, plural, stamp, toast } from './ui/dom.js';
+import { button, bytes, confirm, dialog, duration, explain, failed, h, plural, toast } from './ui/dom.js';
 import { crashBox } from './views/feedback.js';
 
 export async function startListening() {
@@ -24,7 +24,10 @@ export async function startListening() {
   });
   await listen('exited', async () => {
     const exit = await invoke('take_exit');
-    if (exit) report(exit);
+    if (exit) {
+      report(exit);
+      emit('played', exit.profileId);
+    }
     reloadStore().catch(console.error);
   });
 }
@@ -87,7 +90,7 @@ export async function enterWorld(world) {
     );
     if (!ok) return;
     try {
-      await invoke('world_backup', { id: p.id, folder: world.folder, label: stamp() });
+      await invoke('world_backup', { id: p.id, folder: world.folder, before: true });
     } catch (e) {
       // Senza copia non si rischia.
       return void failed('Copia non riuscita, quindi non ho aperto il mondo')(e);
@@ -102,12 +105,20 @@ const CAUSES = {
   'missing-mod': ['Manca una mod', 'Una delle mod ne vuole un’altra che non c’è, o una versione diversa.'],
   'wrong-version': ['Due mod vogliono versioni diverse', 'Elimina la prima delle due e aggiungila di nuovo da Mod: NovaCraft sceglie una versione che va d’accordo con le altre.'],
   'bad-mods': ['Due mod non vanno d’accordo', 'Una mod non funziona con questa versione di Minecraft o con le altre. Prova a spegnere l’ultima che hai aggiunto.'],
+  frozen: ['Il gioco si è bloccato', 'Minecraft ha smesso di rispondere e Windows lo ha chiuso. Capita quando il computer è sotto sforzo: se succede ancora, dai più memoria a quest’isola o togli gli shader.'],
   graphics: ['Mancano i driver video', 'Minecraft non riesce a usare la scheda video di questo computer. Vanno installati i suoi driver: dal sito di chi la produce (Intel, AMD o NVIDIA), oppure da Windows Update, fra gli aggiornamenti facoltativi. Poi riavvia il PC.'],
 };
+
+/** "ho fatto questo, ho fatto quello e ho fatto quell'altro" */
+export const list = (items) => new Intl.ListFormat('it').format(items);
 
 /** Racconta com'è andata la partita. */
 export function report(exit) {
   const name = state.profiles.find((p) => p.id === exit.profileId)?.name || 'questa isola';
+  if (!exit.crashed && exit.fixes?.length) {
+    // Lo si racconta adesso: mentre partiva, questa finestra non c'era.
+    toast(`${name} non partiva, e l’ho aggiustata: ${list(exit.fixes)}.`, { time: 25000 });
+  }
   if (!exit.crashed) {
     if (exit.secs < 60 && !exit.newShots) return;
     const shots = exit.newShots ? ` Hai scattato ${plural(exit.newShots, 'foto', 'foto')}.` : '';
@@ -132,6 +143,8 @@ export function report(exit) {
     title,
     h('div.stack',
       h('p', text),
+      exit.offline && h('p', h('b', 'Senza internet non posso aggiustarlo da solo.'), ' Ricollegati e premi di nuovo Gioca: ci penso io.'),
+      exit.fixes?.length > 0 && h('p', `Ho provato ad aggiustarlo da solo (${list(exit.fixes)}), ma non è bastato: ho rimesso tutto com’era.`),
       exit.detail && h('p.quote', exit.detail),
       crashBox(exit),
       exit.log && h('details', h('summary', 'Dettagli tecnici'), h('pre.log', exit.log))),

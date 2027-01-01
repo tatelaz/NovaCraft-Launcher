@@ -9,7 +9,7 @@ const handlers = {};
 const emit = (n, d) => (handlers[n] || []).forEach((f) => f(d));
 
 const store = {
-  settings: { username: 'CR7', recentNames: ['CR7', 'ricky', 'Steve'], sky: q.get('sky') || 'auto', motion: q.get('motion') !== '0', freeOnPlay: true, autoUpdate: true, autoReport: q.get('segnala') === '1' },
+  settings: { username: 'CR7', recentNames: ['CR7', 'ricky', 'Steve'], sky: q.get('sky') || 'auto', motion: q.get('motion') !== '0', freeOnPlay: true, autoUpdate: true, autoReport: q.get('segnala') === '1', autoFix: true, sameOptions: true, autoCopies: true },
   active: q.get('isola') || 'default',
   profiles: [
     { id: 'default', name: 'Casa', biome: q.get('b') || 'plains', seed: 7, version: '26.3', loader: 'fabric', ramMb: 0, dir: '', playSecs: 45200, lastPlayed: now - DAY },
@@ -18,11 +18,15 @@ const store = {
     { id: 'i3', name: 'Creativa', biome: 'end', seed: 12, version: '1.20.1', loader: 'vanilla', ramMb: 0, dir: 'instances/i3', playSecs: 1300, lastPlayed: now - 30 * DAY },
   ],
 };
-let game = { status: 'idle', profileId: '', since: 0 };
+// Pezzi di mondi veri, preparati con `NOVACRAFT_CAMPIONE=<cartella> cargo test --lib samples_for_the_page -- --ignored`
+const SAMPLE = `/@fs/${__SAMPLES__}`;
+const lands = {};
+let copies = [0, 1, 2, 5].map((d, i) => ({ id: String(i), time: now - d * DAY - 3e6, why: ['auto', 'mano', 'auto', 'prima'][i], size: 41e6 }));
+let game = q.get('aggiusta') ? { status: q.get('aggiusta') === '2' ? 'preparing' : 'mending', profileId: 'default', since: 0, fixes: ['ho messo Iris 1.6.4 al posto di Iris 1.6.11'] } : { status: 'idle', profileId: '', since: 0 };
 let progress = { phase: 'check', done: 0, total: 0, speed: 0 };
 let cancelled = false;
 let exit = q.get('exit')
-  ? { profileId: 'default', secs: 4310, crashed: q.get('exit') === 'crash', code: 1, cause: 'missing-mod', detail: "Mod 'Sodium Extra' (sodium-extra) 0.6.0 requires any version of sodium, which is missing!", log: 'java.lang.RuntimeException: …\n\tat net.fabricmc.loader.impl.launch.knot.Knot.launch(Knot.java:74)\n\tat net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)', crashReport: null, newShots: 2 }
+  ? { profileId: 'default', secs: 4310, crashed: q.get('exit') === 'crash', code: 1, cause: 'missing-mod', fixes: q.get('fixes') ? ['ho aggiunto Balm, che serviva a Waystones', 'ho dato 6 GB di memoria al posto di 4 GB: era finita'] : [], detail: "Mod 'Sodium Extra' (sodium-extra) 0.6.0 requires any version of sodium, which is missing!", log: 'java.lang.RuntimeException: …\n\tat net.fabricmc.loader.impl.launch.knot.Knot.launch(Knot.java:74)\n\tat net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)', crashReport: null, newShots: 2 }
   : null;
 const installed = new Set(['26.3', '1.21.4', '1.20.1']);
 let mods = [
@@ -44,13 +48,16 @@ const OPTIONS = { approve: true, undo: true, noCheats: false, smooth: true, preg
 const RULES = { mode: 'survival', difficulty: 'normal', hardcore: false, pvp: true, view: 10, maxPlayers: 10 };
 const makeServer = (s) => ({ id: `server_${Date.now()}`, biome: 'plains', seed: 21, software: 'paper', version: '26.3', ramMb: 0, friends: [], island: '', lastOn: null, ...s, options: { ...OPTIONS, ...s.options }, rules: { ...RULES, ...s.rules } });
 const FRIENDS = [['Ricky', 0], ['Sofi', 1], ['Teo', 3]].map(([name, d]) => ({ key: `k-${name}`, name, allowed: true, lastSeen: now - d * DAY }));
+const RELAY = { key: 'x', turn: 4, step: 2, keepers: [{ key: 'io', name: 'CR7' }, { key: 'k-Ricky', name: 'Ricky' }], fresh: now - 9 * 6e4, copy: 1, placed: 1 };
+const relays = { s1: { status: q.get('staffetta') === 'via' ? 'live' : q.get('staffetta') === 'arriva' ? 'pulling' : '', who: 'Ricky', done: 31e6, total: 88e6, near: isOnNow() ? [{ key: 'k-Ricky', name: 'Ricky', power: 80, synced: true }] : [] } };
+function isOnNow() { return q.get('acceso'); }
 let serverStore = {
   eula: q.get('eula') !== '0',
   active: 's1',
-  servers: q.get('server') === '0' ? [] : [makeServer({ id: 's1', name: 'Gli Esploratori', friends: FRIENDS, lastOn: now }), makeServer({ id: 's2', name: 'Solo PvP', biome: 'nether', seed: 5, software: 'vanilla', version: '1.21.4' }), makeServer({ id: 's3', name: 'Cobblemon', biome: 'mushroom', seed: 9, software: 'neoforge', version: '1.21.1' })],
+  servers: q.get('server') === '0' ? [] : [makeServer({ id: 's1', name: 'Gli Esploratori', friends: FRIENDS, lastOn: now, relay: q.get('staffetta') ? RELAY : null }), makeServer({ id: 's2', name: 'Solo PvP', biome: 'nether', seed: 5, software: 'vanilla', version: '1.21.4' }), makeServer({ id: 's3', name: 'Cobblemon', biome: 'mushroom', seed: 9, software: 'neoforge', version: '1.21.1' })],
 };
 const isOn = q.get('acceso');
-let live = { status: isOn ? 'on' : 'off', id: 's1', since: now - 42 * 6e4, players: isOn ? ['CR7', 'Ricky', 'Sofi', 'Teo'].slice(isOn === '2' ? 1 : 0) : [], knocks: [], link: isOn ? 'ready' : '', lag: 0, pregen: -1, problems: [], error: null };
+let live = { status: isOn ? 'on' : 'off', id: 's1', since: now - 42 * 6e4, players: isOn ? ['CR7', 'Ricky', 'Sofi', 'Teo'].slice(isOn === '2' ? 1 : 0) : [], knocks: [], link: isOn ? 'ready' : '', lag: 0, pregen: -1, problems: [], error: null, passing: '' };
 const setLive = (p) => emit('server', (live = { ...live, ...p }));
 if (q.get('bussa')) setTimeout(() => setLive({ knocks: [q.get('bussa') === '2' ? { key: 'k9', name: 'Ricky', moved: true } : { key: 'k9', name: 'Luca', moved: false }] }), 900);
 const INVITE = { biome: 'plains', seed: 21, version: '26.3', host: 'CR7', name: 'Gli Esploratori' };
@@ -58,7 +65,7 @@ const CARD = { ...INVITE, loader: 'fabric', loaderVersion: '', mods: Array.from(
 const findServer = (id) => serverStore.servers.find((s) => s.id === id);
 
 const run = {
-  server_boot: () => ({ store: structuredClone(serverStore), live, progress: { phase: 'check', done: 0, total: 0, speed: 0 }, options: { paper: Object.keys(OPTIONS), purpur: Object.keys(OPTIONS), fabric: Object.keys(OPTIONS), quilt: Object.keys(OPTIONS), vanilla: ['approve', 'smooth', 'autoStop', 'skins', 'backups'], forge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'backups'], neoforge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'skins', 'backups'] }, visit: { status: '', code: '', card: null, why: '', strangers: [] }, opened: q.get('invito') ? 'x' : null }),
+  server_boot: () => ({ store: structuredClone(serverStore), live, progress: { phase: 'check', done: 0, total: 0, speed: 0 }, options: { paper: Object.keys(OPTIONS), purpur: Object.keys(OPTIONS), fabric: Object.keys(OPTIONS), quilt: Object.keys(OPTIONS), vanilla: ['approve', 'smooth', 'autoStop', 'skins', 'backups'], forge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'backups'], neoforge: ['approve', 'smooth', 'pregen', 'autoStop', 'voice', 'skins', 'backups'] }, relays, me: 'io', visit: { status: '', code: '', card: null, why: '', strangers: [] }, opened: q.get('invito') ? 'x' : null }),
   server_accept_rules: () => void (serverStore.eula = true),
   softwares_available: async ({ version }) => (await wait(300), { paper: true, vanilla: true, purpur: !version.startsWith('1.8'), fabric: !version.startsWith('1.8'), quilt: !version.startsWith('1.8'), forge: true, neoforge: /^(1\.2|2)/.test(version) }),
   server_create: async ({ draft }) => {
@@ -94,6 +101,25 @@ const run = {
     setTimeout(() => setLive({ status: 'off', players: [], knocks: [], link: '' }), 900);
   },
   server_enter: async () => (await wait(500), setLive({ players: ['CR7', ...live.players.filter((p) => p !== 'CR7')] }), store.profiles[0]),
+  server_keeper: ({ id, key, on }) => {
+    const s = findServer(id);
+    s.relay ||= structuredClone({ ...RELAY, keepers: [RELAY.keepers[0]] });
+    s.relay.keepers = s.relay.keepers.filter((k) => k.key !== key);
+    if (on) s.relay.keepers.push({ key, name: s.friends.find((f) => f.key === key).name });
+    if (s.relay.keepers.length < 2) s.relay = null;
+    return structuredClone(s);
+  },
+  server_pass: async () => {
+    setLive({ passing: 'Ricky' });
+    await wait(1500);
+    setLive({ status: 'stopping' });
+    setTimeout(() => {
+      relays.s1 = { status: 'live', who: 'Ricky', near: [], done: 0, total: 0 };
+      setLive({ status: 'off', players: [], knocks: [], link: '', passing: '' });
+      emit('relay', { ...relays });
+    }, 1500);
+  },
+  relay_accept: () => findServer('s1'),
   server_command: () => {},
   server_log: ({ since }) => ({ next: 4, lines: ['[NovaCraft] Accendo Gli Esploratori (Paper 26.3), 2560 MB di memoria', '[12:00:01 INFO]: Done (5.1s)! For help, type "help"', '[12:04:10 INFO]: Ricky joined the game', '[12:06:33 WARN]: Can\'t keep up! Is the server overloaded?'].map((text) => ({ err: false, text })).slice(since) }),
   server_link: () => 'https://tatelaz.github.io/NovaCraft-Launcher/#AQk3f9Zb1xT8mQ2vLrW0nYcHsD5uEoKjPaGiRtFwXqNzB7lMhVdCyU6',
@@ -116,7 +142,7 @@ const run = {
     emit('visit', { status: 'waiting' });
     if (q.get('invito') === 'aspetta') return;
     await wait(1600);
-    emit('visit', { status: 'ready', card: CARD, strangers: q.get('invito') === 'mod' ? ['mod-strana.jar'] : [] });
+    emit('visit', { status: 'ready', card: { ...CARD, keeper: q.get('invito') === 'affida', link: 'x' }, strangers: q.get('invito') === 'mod' ? ['mod-strana.jar'] : [] });
   },
   visit_leave: () => {},
   visit_enter: async () => (await wait(900), store.profiles[0]),
@@ -212,11 +238,23 @@ const run = {
     return run.create_profile({ draft: { name, biome, seed: 3, version: '1.21.4', loader: 'fabric', ramMb: 0 } });
   },
   world_list: () => [
-    { folder: 'a', name: 'Nuovo mondo', mode: 0, hardcore: false, lastPlayed: now - DAY, version: '26.3', icon: false, size: 41e6 },
-    { folder: 'b', name: 'Castello', mode: 1, hardcore: false, lastPlayed: now - 9 * DAY, version: '26.3', icon: false, size: 18e6 },
+    { folder: 'a', name: 'Nuovo mondo', mode: 0, hardcore: false, lastPlayed: now - DAY, version: '26.3', icon: false, size: 41e6, readable: true },
+    { folder: 'b', name: 'Castello', mode: 1, hardcore: false, lastPlayed: now - 9 * DAY, version: '26.3', icon: false, size: 18e6, readable: true },
     { folder: 'c', name: 'Un cuore solo', mode: 0, hardcore: true, lastPlayed: now - 50 * DAY, version: '1.20.1', icon: false, size: 6e6 },
   ],
-  world_backup: async ({ folder, label }) => (await wait(700), `${folder}_${label}.zip`),
+  world_backup: async ({ before }) => (await wait(700), void (copies = [{ id: `n${Date.now()}`, time: Date.now(), why: before ? 'prima' : 'mano', size: 41e6 }, ...copies])),
+  world_copies: () => copies,
+  world_restore: async () => (await wait(500), 'token'),
+  world_restore_undo: () => {},
+  land_get: ({ id }) => structuredClone(lands[id] || null),
+  land_save: ({ id, land }) => {
+    lands[id] = structuredClone(land);
+    const p = store.profiles.find((x) => x.id === id);
+    p.land = land ? (p.land || 0) + 1 : 0;
+    return { ...p };
+  },
+  land_cut: async ({ folder, size }) => (await fetch(`${SAMPLE}/cut-${folder}-${size}.json`)).json(),
+  world_atlas: async () => (await fetch(`${SAMPLE}/atlas.json`)).json(),
   shot_list: () => ['26', '27', '28', '29', '30'].map((d, i) => ({ file: `2026-11-${d}_17.49.30.png`, time: now - i * DAY })),
   shot_remove: () => 'token',
   import_files: () => [],
@@ -243,7 +281,8 @@ export async function invoke(cmd, args = {}) {
   return run[cmd](args);
 }
 export const listen = async (name, fn) => void (handlers[name] ||= []).push(fn);
-export const image = (kind, id, file) => {
+export const image = (kind, id, file, at) => {
+  if (kind === 'tile') return `${SAMPLE}/tile-${at}.bin`;
   const n = [...String(file)].reduce((a, c) => a + c.charCodeAt(0), 0);
   return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="hsl(${200 + (n % 40)} 60% 70%)"/><rect y="6" width="16" height="3" fill="hsl(${90 + (n % 50)} 40% 45%)"/><rect x="${n % 9}" y="3" width="4" height="4" fill="hsl(${n % 60} 45% 50%)"/></svg>`)}`;
 };

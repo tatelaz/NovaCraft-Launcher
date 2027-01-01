@@ -1,12 +1,13 @@
 // La schermata principale: l'isola, il pulsante per giocare e le altre isole.
 
 import { image, invoke } from '../api.js';
-import { enterWorld, fraction, play, progressText, stopGame } from '../play.js';
+import { enterWorld, fraction, list, play, progressText, stopGame } from '../play.js';
 import { isModded, loaderName } from '../loaders.js';
 import { thumbInto } from '../scene.js';
 import { openInvite } from '../server.js';
 import { active, emit, islands, on, select, state } from '../state.js';
 import { ago, button, duration, failed, fill, h, ico, plural } from '../ui/dom.js';
+import { openBuild } from './build.js';
 import { openIsland } from './island.js';
 
 export function home(page) {
@@ -40,7 +41,7 @@ export function home(page) {
     const bits = [`Minecraft ${p.version || '…'}`];
     if (isModded(p)) bits.push(summary?.mods ? `${loaderName(p.loader)} con ${plural(summary.mods, 'mod', 'mod')}` : `con ${loaderName(p.loader)}`);
     if (p.invite) bits.push('sul server di un amico');
-    fill(meta, h('span', bits.join(' ')), button('Modifica', { icon: 'pencil', kind: 'quiet', onclick: () => openIsland(p) }));
+    fill(meta, h('span', bits.join(' ')), button('Modifica', { icon: 'pencil', kind: 'quiet', onclick: () => openIsland(p) }), button('Costruisci', { icon: 'hammer', kind: 'quiet', title: 'Costruisci sulla tua isola', onclick: () => openBuild(p).catch(failed('Non riesco ad aprire l’isola')) }));
     const time = duration(p.playSecs);
     played.textContent = p.lastPlayed ? `${time[0].toUpperCase()}${time.slice(1)} di gioco, l’ultima volta ${ago(p.lastPlayed)}` : 'Non ci hai ancora giocato';
     drawActions();
@@ -52,6 +53,14 @@ export function home(page) {
     live = null;
     clearInterval(clock);
 
+    // Il gioco è caduto: lo sto aggiustando da solo, e lo dico.
+    const fixes = game.profileId === p.id && game.fixes?.length ? h('p.what', `Finora ${list(game.fixes)}.`) : null;
+    if (game.status === 'mending' && game.profileId === p.id) {
+      return fill(actions,
+        h('div.playing.wait', h('strong', 'Lo aggiusto io'), h('span', 'Minecraft si è chiuso: cerco il motivo')),
+        button('Annulla', { icon: 'close', onclick: () => invoke('cancel') }),
+        fixes);
+    }
     const pack = game.profileId === 'modpack'; // sta nascendo un'isola nuova
     if (game.status === 'preparing' && (pack || game.profileId === p.id)) {
       const bar = h('div.fill');
@@ -62,7 +71,8 @@ export function home(page) {
         h('div.progress', { role: 'progressbar', 'aria-label': 'Preparazione del gioco' }, bar, pct),
         button('Annulla', { icon: 'close', onclick: () => invoke('cancel') }),
         pack && h('p.what', 'Preparo la nuova isola col modpack.'),
-        text);
+        text,
+        fixes);
       return drawProgress();
     }
     if (game.status === 'running' && game.profileId === p.id) {
@@ -73,7 +83,8 @@ export function home(page) {
       return fill(actions,
         h('div.playing', h('strong', 'Stai giocando'), time),
         button('Console', { icon: 'terminal', onclick: () => emit('go', 'console') }),
-        button('Chiudi il gioco', { icon: 'stop', onclick: stopGame }));
+        button('Chiudi il gioco', { icon: 'stop', onclick: stopGame }),
+        fixes);
     }
     if (game.status !== 'idle') {
       return fill(actions,
@@ -92,7 +103,7 @@ export function home(page) {
     fill(actions,
       h('button.play', { type: 'button', onclick: () => play(), disabled: !p.version }, ico('play', 3), h('span', label)),
       world && h('button.resume', { type: 'button', onclick: () => enterWorld(world), title: `Apri Minecraft direttamente in “${world.name}”` },
-        world.icon ? h('img', { src: image('world', p.id, world.folder), alt: '' }) : thumbInto(h('img', { alt: '' }), p.biome, p.seed),
+        world.icon ? h('img', { src: image('world', p.id, world.folder), alt: '' }) : thumbInto(h('img', { alt: '' }), p.biome, p.seed, p),
         h('span', h('small', 'Continua'), h('b', world.name))));
   }
 
@@ -109,7 +120,7 @@ export function home(page) {
     fill(dock,
       islands().map((p) =>
         h('button.isle-card', { type: 'button', 'aria-pressed': String(p.id === state.active), onclick: () => select(p.id).catch(failed('Isola non selezionata')) },
-          thumbInto(h('img', { alt: '', width: 124, height: 104 }), p.biome, p.seed),
+          thumbInto(h('img', { alt: '', width: 124, height: 104 }), p.biome, p.seed, p),
           h('b', p.name),
           h('small', p.invite ? 'server di un amico' : `${p.version || 'da scegliere'}${isModded(p) ? `, ${loaderName(p.loader)}` : ''}`))),
       h('button.isle-card.new', { type: 'button', onclick: () => openIsland(null) }, ico('plus', 4), h('b', 'Nuova isola'), h('small', 'o un modpack')));

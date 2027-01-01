@@ -145,7 +145,7 @@ impl Pack {
         let items = self.unsupported_by("client").filter_map(|f| self.item(f, server).ok()).collect();
         downloader::download_all(downloader::missing(items, false).await, tracker).await?;
         let (path, server) = (self.archive.path().to_path_buf(), server.to_path_buf());
-        tauri::async_runtime::spawn_blocking(move || extract_overrides(&path, &server, &["server-overrides/"]))
+        tauri::async_runtime::spawn_blocking(move || extract_overrides(&path, &server, &["server-overrides/"], true))
             .await
             .map_err(|e| e.to_string())?
     }
@@ -160,12 +160,31 @@ impl Pack {
         Ok(DownloadItem { url: url.clone(), path, sha1: f.hashes.get("sha1").cloned(), size: f.file_size })
     }
 
-    /// Scarica le mod e copia le configurazioni nella cartella dell'isola.
+    /// Scarica le mod e copia le configurazioni nella cartella dell'isola. Se il
+    /// modpack è uscito con mod che insieme non partono, le mette d'accordo.
     pub async fn install(self, game_dir: &Path, tracker: &Arc<Tracker>) -> Result<(), String> {
+        let (loader, version) = (self.loader, self.game_version.clone());
+        self.fill(game_dir, tracker, true).await?;
+        for swap in modrinth::make_peace(game_dir, loader, &version, true).await {
+            eprintln!("[NovaCraft] modpack: {}", swap.said);
+        }
+        Ok(())
+    }
+
+    /// Tutto tranne le mod: quelle le decide il server in cui si entra, che può
+    /// averne cambiata qualcuna.
+    pub async fn install_settings(self, game_dir: &Path, tracker: &Arc<Tracker>) -> Result<(), String> {
+        self.fill(game_dir, tracker, false).await
+    }
+
+    async fn fill(self, game_dir: &Path, tracker: &Arc<Tracker>, mods: bool) -> Result<(), String> {
         let mut items = Vec::new();
         for f in &self.index.files {
             if f.env.as_ref().and_then(|e| e.get("client")).is_some_and(|c| c == "unsupported") {
                 continue; // serve solo ai server
+            }
+            if !mods && is_mod_path(&f.path) {
+                continue;
             }
             items.push(self.item(f, game_dir)?);
         }
@@ -174,13 +193,18 @@ impl Pack {
 
         tracker.phase("finish");
         let game_dir = game_dir.to_path_buf();
-        tauri::async_runtime::spawn_blocking(move || extract_overrides(self.archive.path(), &game_dir, &["overrides/", "client-overrides/"]))
+        tauri::async_runtime::spawn_blocking(move || extract_overrides(self.archive.path(), &game_dir, &["overrides/", "client-overrides/"], mods))
             .await
             .map_err(|e| e.to_string())?
     }
 }
 
-fn extract_overrides(archive: &Path, game_dir: &Path, folders: &[&str]) -> Result<(), String> {
+/// Un file che finisce fra le mod.
+fn is_mod_path(relative: &str) -> bool {
+    relative.replace('\\', "/").trim_start_matches("./").to_lowercase().starts_with("mods/")
+}
+
+fn extract_overrides(archive: &Path, game_dir: &Path, folders: &[&str], mods: bool) -> Result<(), String> {
     let mut zip = open_zip(archive)?;
     // Prima i file comuni, poi quelli solo per chi gioca (che hanno la precedenza).
     for prefix in folders {
@@ -188,7 +212,7 @@ fn extract_overrides(archive: &Path, game_dir: &Path, folders: &[&str]) -> Resul
             let mut entry = zip.by_index(i).map_err(|e| format!("Modpack non leggibile: {}", e))?;
             let name = entry.name().replace('\\', "/");
             let Some(relative) = name.strip_prefix(*prefix) else { continue };
-            if entry.is_dir() || relative.is_empty() {
+            if entry.is_dir() || relative.is_empty() || (!mods && is_mod_path(relative)) {
                 continue;
             }
             let Some(target) = safe_path(game_dir, relative) else { continue };

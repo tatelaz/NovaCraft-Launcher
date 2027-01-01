@@ -2,7 +2,7 @@
 // Scritto apposta per restare leggerissimo: ombre, luci e "texture" vengono
 // calcolate una volta sola quando l'isola nasce, poi ogni fotogramma è quasi gratis.
 
-import { H, MATERIALS, N, generateIsland, rng } from './islands.js';
+import { MATERIALS, rng } from './islands.js';
 import { buildPlayer, PLAYER_SCALE } from './player.js';
 
 const T = 8; // quadretti per lato di ogni faccia
@@ -54,7 +54,7 @@ const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 function viewProjection(eye, target, fov, aspect, shiftX, shiftY) {
   const f = 1 / Math.tan(fov / 2);
   const near = 3;
-  const far = 260;
+  const far = 520;
   const z = norm([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
   const x = norm(cross([0, 1, 0], z));
   const y = cross(z, x);
@@ -70,18 +70,59 @@ function viewProjection(eye, target, fov, aspect, shiftX, shiftY) {
       out[r + c * 4] = s;
     }
   }
+  /** La direzione in cui guarda un punto dello schermo (da -1 a 1). */
+  out.ray = (px, py) => {
+    const a = ((px - shiftX) * aspect) / f;
+    const b = (py - shiftY) / f;
+    return norm([0, 1, 2].map((i) => x[i] * a + y[i] * b - z[i]));
+  };
+  out.eye = eye;
   return out;
 }
 
 // ---------- Costruzione della mesh e delle luci ----------
 
-function bake(island) {
-  const { grid, boxes, lights, spawn, spots, beacon } = island;
+/** Su un'isola grande il personaggio sembrerebbe una formica: cresce un po' anche lui. */
+const sizeOn = (n) => 1 + Math.max(0, n - 17) * 0.018;
+
+/** L'acqua e il vetro: ci si vede attraverso, e la luce passa. */
+const seeThrough = (m) => MATERIALS[m].fluid || MATERIALS[m].clear;
+/** Sopra questa misura, dentro la roccia non si disegna niente: sarebbe troppo. */
+const LARGE = 23;
+
+/** Le facce già dipinte, in qualche variante: rifarle ogni volta costava più della luce. */
+const VARIANTS = 12;
+const painted = new Map();
+function tileOf(m, face, variant) {
+  const key = m * 64 + face * 16 + variant;
+  let tile = painted.get(key);
+  if (!tile) {
+    const rnd = rng(m * 7919 + face * 31 + variant * 104729 + 1);
+    const { paint } = MATERIALS[m];
+    tile = new Float32Array(T * T * 4);
+    for (let j = 0; j < T; j++) {
+      for (let i = 0; i < T; i++) {
+        const c = paint(face, i, j, rnd);
+        tile.set([c[0], c[1], c[2], Math.min(255, (c[3] || 0) * 255)], (i + j * T) * 4);
+      }
+    }
+    painted.set(key, tile);
+  }
+  return tile;
+}
+
+/**
+ * Prepara un'isola per la scheda video: facce, colori, luci. Con `quick` le luci sono
+ * calcolate a grandi linee: serve mentre si costruisce, per rispondere subito al clic.
+ */
+function bake(island, quick = false) {
+  const { n: N, h: H, grid, boxes, lights, spawn, spots, beacon } = island;
+  const size = PLAYER_SCALE * sizeOn(N);
   const at = (x, y, z) => (x >= 0 && y >= 0 && z >= 0 && x < N && z < N && y < H ? grid[x + z * N + y * N * N] : 0);
-  const solid = (x, y, z) => {
-    const m = at(x, y, z);
-    return m && !MATERIALS[m].fluid ? 1 : 0;
-  };
+  // Quali celle fermano luce e sguardi: chiesto milioni di volte, quindi pronto in un elenco.
+  const full = Uint8Array.from(grid, (m) => (m && !seeThrough(m) ? 1 : 0));
+  const solid = (x, y, z) => (x >= 0 && y >= 0 && z >= 0 && x < N && z < N && y < H ? full[x + z * N + y * N * N] : 0);
+  const span = N * 0.92;
   const rnd = rng(island.seed ^ 0x5bd1e995);
 
   // Ordine di costruzione: l'isola cresce a partire dai piedi del giocatore.
@@ -91,14 +132,15 @@ function bake(island) {
       for (let x = 0; x < N; x++) {
         const i = x + z * N + y * N * N;
         if (!grid[i]) continue;
-        const flat = Math.hypot(x + 0.5 - spawn[0], z + 0.5 - spawn[2]) / 15.5;
+        const flat = Math.hypot(x + 0.5 - spawn[0], z + 0.5 - spawn[2]) / span;
         order[i] = Math.min(0.999, flat * 0.66 + (y / H) * 0.3 + rnd() * 0.06);
       }
     }
   }
 
   // Dal punteggio alla classifica: così a metà download c'è davvero mezza isola.
-  const ranked = Array.from(order.keys()).filter((i) => grid[i]).sort((a, b) => order[a] - order[b]);
+  // Mentre si costruisce non c'è nessun download da seguire: niente classifica.
+  const ranked = quick ? [] : Array.from(order.keys()).filter((i) => grid[i]).sort((a, b) => order[a] - order[b]);
   const scores = ranked.map((i) => order[i]);
   ranked.forEach((i, r) => (order[i] = (r / ranked.length) * 0.999));
   /** Posizione in classifica di un oggetto che non è un blocco intero. */
@@ -110,10 +152,11 @@ function bake(island) {
       if (scores[mid] < score) lo = mid + 1;
       else hi = mid;
     }
-    return (lo / scores.length) * 0.999;
+    return scores.length ? (lo / scores.length) * 0.999 : 0.5;
   };
 
   const quads = [];
+  const panes = [];
   const fluids = [];
   for (let y = 0; y < H; y++) {
     for (let z = 0; z < N; z++) {
@@ -130,10 +173,15 @@ function bake(island) {
           const { n } = FACES[k];
           const near = at(x + n[0], y + n[1], z + n[2]);
           if (fluid) {
-            if (near) continue;
+            if (near && !MATERIALS[near].clear) continue;
             fluids.push({ k, x, y, z, sx: 1, sy: 1 - drop, sz: 1, m, order: order[i], open: true });
+          } else if (MATERIALS[m].clear) {
+            // Fra un vetro e l'altro, o contro un muro, non c'è niente da disegnare.
+            if (near === m || solid(x + n[0], y + n[1], z + n[2])) continue;
+            panes.push({ k, x, y, z, sx: 1, sy: 1, sz: 1, m, order: order[i], open: true, small: true });
           } else {
-            const covered = near && !MATERIALS[near].fluid;
+            const covered = near && !seeThrough(near);
+            if (covered && N > LARGE) continue;
             if (covered && !exposed && order[x + n[0] + (z + n[2]) * N + (y + n[1]) * N * N] <= order[i]) continue;
             quads.push({ k, x, y, z, sx: 1, sy: 1, sz: 1, m, order: order[i], open: !covered });
           }
@@ -142,12 +190,13 @@ function bake(island) {
     }
   }
   for (const [x0, y0, z0, x1, y1, z1, m] of boxes) {
-    const flat = Math.hypot((x0 + x1) / 2 - spawn[0], (z0 + z1) / 2 - spawn[2]) / 15.5;
+    const flat = Math.hypot((x0 + x1) / 2 - spawn[0], (z0 + z1) / 2 - spawn[2]) / span;
     const o = rankOf(flat * 0.66 + (y0 / H) * 0.3 + 0.05);
-    for (let k = 0; k < 6; k++) quads.push({ k, x: x0, y: y0, z: z0, sx: x1 - x0, sy: y1 - y0, sz: z1 - z0, m, order: o, open: true, small: true });
+    const into = MATERIALS[m].clear ? panes : quads;
+    for (let k = 0; k < 6; k++) into.push({ k, x: x0, y: y0, z: z0, sx: x1 - x0, sy: y1 - y0, sz: z1 - z0, m, order: o, open: true, small: true });
   }
 
-  const all = quads.concat(fluids);
+  const all = quads.concat(panes, fluids);
   const rows = Math.ceil(all.length / CELLS_ROW);
   const height = Math.max(T, rows * T);
   const albedo = new Uint8Array(ATLAS_W * height * 4);
@@ -169,7 +218,7 @@ function bake(island) {
     let tx = dx ? (dx > 0 ? x + 1 - px : px - x) * ix : 1e9;
     let ty = dy ? (dy > 0 ? y + 1 - py : py - y) * iy : 1e9;
     let tz = dz ? (dz > 0 ? z + 1 - pz : pz - z) * iz : 1e9;
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 150; i++) {
       let t;
       if (tx < ty && tx < tz) {
         t = tx;
@@ -190,7 +239,22 @@ function bake(island) {
     return false;
   };
 
-  const texels = []; // punti esposti: servono per ricalcolare il sole quando cambia l'ora
+  // Le luci vicine a ogni zona di 4 blocchi: un mondo vero può avere decine di torce.
+  const near4 = new Map();
+  const lightsAt = (x, y, z) => {
+    const key = (x >> 2) + (y >> 2) * 64 + (z >> 2) * 4096;
+    if (!near4.has(key)) {
+      const [cx, cy, cz] = [((x >> 2) + 0.5) * 4, ((y >> 2) + 0.5) * 4, ((z >> 2) + 0.5) * 4];
+      near4.set(key, lights.filter((l) => Math.hypot(l[0] - cx, l[1] - cy, l[2] - cz) < l[3] + 3.7));
+    }
+    return near4.get(key);
+  };
+
+  // I punti esposti: servono per ricalcolare il sole quando cambia l'ora.
+  const step = quick ? 4 : 1; // ogni quanti quadretti si calcola la luce
+  let texels = new Float32Array(1 << 16);
+  let count = 0;
+  const lit = [0, 0, 0];
   all.forEach((q, qi) => {
     const F = FACES[q.k];
     const size = [q.sx, q.sy, q.sz];
@@ -204,6 +268,7 @@ function bake(island) {
     const cy = Math.floor(qi / CELLS_ROW) * T;
     const mat = MATERIALS[q.m];
     const centre = base.map((b, a) => b + size[a] / 2);
+    const around = lightsAt(Math.floor(centre[0]), Math.floor(centre[1]), Math.floor(centre[2]));
 
     // Vertici
     for (let c = 0; c < 4; c++) {
@@ -242,29 +307,51 @@ function bake(island) {
       ao[3] = corner(-1, 1);
     }
 
+    // Sempre la stessa variante nello stesso posto: costruendo, i vicini non devono cambiare faccia.
+    const variant = Math.abs((Math.floor(q.x) * 73856093) ^ (Math.floor(q.y) * 19349663) ^ (Math.floor(q.z) * 83492791) ^ (q.k * 7)) % VARIANTS;
+    const tile = tileOf(q.m, F.paint, variant);
+    const [ku, kv] = q.small ? [Math.min(1, lu), Math.min(1, lv)] : [1, 1];
     for (let j = 0; j < T; j++) {
+      const fv = (j + 0.5) / T;
+      const row = Math.floor(j * kv) * T;
       for (let i = 0; i < T; i++) {
         const fu = (i + 0.5) / T;
-        const fv = (j + 0.5) / T;
-        const col = mat.paint(F.paint, q.small ? Math.floor(i * Math.min(1, lu)) : i, q.small ? Math.floor(j * Math.min(1, lv)) : j, rnd);
+        const s = (Math.floor(i * ku) + row) * 4;
         const occ = q.open ? lerp(lerp(ao[0], ao[1], fu), lerp(ao[3], ao[2], fu), fv) : 0.62;
         const t = (cx + i + (cy + j) * ATLAS_W) * 4;
-        albedo[t] = Math.min(255, col[0] * occ);
-        albedo[t + 1] = Math.min(255, col[1] * occ);
-        albedo[t + 2] = Math.min(255, col[2] * occ);
-        albedo[t + 3] = Math.min(255, (col[3] || 0) * 255);
-        if (!q.open) continue;
+        albedo[t] = Math.min(255, tile[s] * occ);
+        albedo[t + 1] = Math.min(255, tile[s + 1] * occ);
+        albedo[t + 2] = Math.min(255, tile[s + 2] * occ);
+        albedo[t + 3] = tile[s + 3];
+      }
+    }
+    if (!q.open) return;
+    for (let j = 0; j < T; j += step) {
+      for (let i = 0; i < T; i += step) {
+        const fu = (i + step / 2) / T;
+        const fv = (j + step / 2) / T;
+        const t = (cx + i + (cy + j) * ATLAS_W) * 4;
 
         const px = o[0] + eu[0] * fu + ev[0] * fv + F.n[0] * 0.03;
         const py = o[1] + eu[1] * fu + ev[1] * fv + F.n[1] * 0.03;
         const pz = o[2] + eu[2] * fu + ev[2] * fv + F.n[2] * 0.03;
-        texels.push(t, px, py, pz, q.k);
+        if (count + 5 > texels.length) {
+          const more = new Float32Array(texels.length * 2);
+          more.set(texels);
+          texels = more;
+        }
+        texels[count] = t / 4;
+        texels[count + 1] = px;
+        texels[count + 2] = py;
+        texels[count + 3] = pz;
+        texels[count + 4] = q.k;
+        count += 5;
 
         // Luce di lanterne, finestre, lava…
         let r = 0;
         let g = 0;
         let bl = 0;
-        for (const [lx, ly, lz, reach, id] of lights) {
+        for (const [lx, ly, lz, reach, id] of around) {
           const dx = lx - px;
           const dy = ly - py;
           const dz = lz - pz;
@@ -279,9 +366,11 @@ function bake(island) {
           g += c[1] * k;
           bl += c[2] * k;
         }
-        light[t] = Math.min(255, r * 200);
-        light[t + 1] = Math.min(255, g * 200);
-        light[t + 2] = Math.min(255, bl * 200);
+        if (!r && !g && !bl) continue;
+        lit[0] = Math.min(255, r * 200);
+        lit[1] = Math.min(255, g * 200);
+        lit[2] = Math.min(255, bl * 200);
+        for (let b = 0; b < step; b++) for (let a = 0; a < step; a++) light.set(lit, t + (a + b * ATLAS_W) * 4);
       }
     }
   });
@@ -289,9 +378,9 @@ function bake(island) {
   /** Calcola dove batte il sole, ombre comprese (anche quella del giocatore). */
   const relight = (dir) => {
     const d = norm(dir);
-    const half = 0.27 * PLAYER_SCALE * 1.1;
-    const tall = 1.95 * PLAYER_SCALE;
-    for (let i = 0; i < texels.length; i += 5) {
+    const half = 0.27 * size * 1.1;
+    const tall = 1.95 * size;
+    for (let i = 0; i < count; i += 5) {
       const F = FACES[texels[i + 4]];
       const face = dot(F.n, d);
       let v = 0;
@@ -316,9 +405,10 @@ function bake(island) {
           }
           if (t1 > t0) v = 0;
         }
-        if (v && blocked(px, py, pz, d[0], d[1], d[2], 40)) v = 0;
+        if (v && blocked(px, py, pz, d[0], d[1], d[2], 90)) v = 0;
       }
-      light[texels[i] + 3] = v * 255;
+      const t = texels[i] * 4 + 3;
+      for (let b = 0; b < step; b++) for (let a = 0; a < step; a++) light[t + (a + b * ATLAS_W) * 4] = v * 255;
     }
   };
 
@@ -342,7 +432,7 @@ function bake(island) {
   }
   for (const b of boxes) high = Math.max(high, b[4]);
 
-  return { low, high, verts, index, albedo, light, height, solidCount: quads.length * 6, fluidCount: fluids.length * 6, relight, lamp, spawn, spots, beacon };
+  return { n: N, h: H, size, island, low, high, verts, index, albedo, light, height, solidCount: quads.length * 6, paneCount: panes.length * 6, fluidCount: fluids.length * 6, relight, lamp, spawn, spots, beacon };
 }
 
 // ---------- Shader ----------
@@ -365,7 +455,7 @@ void main(){
 const WORLD_FS = `#version 300 es
 precision highp float;
 uniform sampler2D uAlbedo; uniform sampler2D uLight;
-uniform vec3 uSun; uniform vec3 uSky; uniform float uGlow; uniform float uAlpha; uniform float uFlow; uniform float uFlash;
+uniform vec3 uSun; uniform vec3 uSky; uniform float uGlow; uniform float uAlpha; uniform float uFlow; uniform float uGlass;
 in vec2 vLocal; flat in vec2 vCell; in float vAmb; out vec4 outColor;
 void main(){
   vec2 f = vLocal; vec2 w = max(fwidth(f), 1e-4);
@@ -377,6 +467,8 @@ void main(){
   vec3 base = a.rgb * a.rgb;
   vec3 lit = base * (uSky * vAmb + uSun * l.a + l.rgb * 1.7 * uGlow);
   lit = mix(lit, base * (0.75 + 0.5 * min(uGlow, 1.0)), a.a);
+  // Nel vetro il quarto numero dice quanto è pieno, non quanto brilla.
+  if (uGlass > 0.0) lit = base * (uSky * vAmb + uSun * l.a * 0.8 + l.rgb * uGlow + 0.12);
   float alpha = uAlpha < 1.0 ? mix(uAlpha, 1.0, a.a) : 1.0;
   outColor = vec4(sqrt(lit) * alpha, alpha);
 }`;
@@ -454,6 +546,9 @@ export class Engine {
     this.beam = 0; // quanto è acceso il fascio di luce, da 0 a 1
     this.beamColor = [0.4, 1, 0.5];
     this.phase = 'day';
+    this.zoom = 1; // da vicino, per costruire
+    this.pan = [0, 0, 0];
+    this.mark = null; // la cella indicata mentre si costruisce: { cell, colour }
     this.showPlayer = true;
     this.#setup();
     canvas.addEventListener('webglcontextlost', (e) => e.preventDefault());
@@ -526,13 +621,67 @@ export class Engine {
     return t;
   }
 
-  setIsland(biome, seed) {
-    if (this.biome === biome && this.seed === seed) return;
-    this.biome = biome;
-    this.seed = seed;
-    this.baked = bake(generateIsland(biome, seed));
+  /** Mostra un'isola (`make` la prepara); `key` la riconosce, per non rifare lo stesso lavoro. */
+  setIsland(make, key, quick) {
+    if (key && this.key === key) return;
+    this.key = key;
+    this.baked = bake(make(), quick);
     this.baked.relight(LIGHTING[this.phase].dir);
     this.#upload();
+  }
+
+  /** Che cosa c'è sotto un punto dello schermo (frazioni 0..1): la cella e la faccia colpita. */
+  pick(px, py) {
+    const b = this.baked;
+    if (!b) return null;
+    const vp = this.camera();
+    const d = vp.ray(px * 2 - 1, 1 - py * 2);
+    const { n, h } = b;
+    // Si entra nella griglia dal bordo, poi un blocco alla volta.
+    let t0 = 0;
+    let t1 = 1e9;
+    [n, h, n].forEach((max, a) => {
+      if (Math.abs(d[a]) < 1e-9) return;
+      const u = -vp.eye[a] / d[a];
+      const v = (max - vp.eye[a]) / d[a];
+      t0 = Math.max(t0, Math.min(u, v));
+      t1 = Math.min(t1, Math.max(u, v));
+    });
+    if (t0 >= t1) return null;
+    const p = vp.eye.map((e, a) => e + d[a] * (t0 + 1e-4));
+    const cell = p.map(Math.floor);
+    const step = d.map((v) => (v > 0 ? 1 : -1));
+    const inv = d.map((v) => (v ? Math.abs(1 / v) : 1e9));
+    const next = d.map((v, a) => (v > 0 ? cell[a] + 1 - p[a] : p[a] - cell[a]) * inv[a]);
+    let face = [0, 1, 0];
+    const { grid, boxes } = b.island;
+    /** Un oggetto piccolo si tocca solo dov'è davvero. */
+    const touches = (x, y, z) => boxes.some((k) => {
+      if (Math.floor((k[0] + k[3]) / 2) !== x || Math.floor((k[1] + k[4]) / 2) !== y || Math.floor((k[2] + k[5]) / 2) !== z) return false;
+      let a0 = 0;
+      let a1 = 1e9;
+      for (let a = 0; a < 3; a++) {
+        const u = (k[a] - 0.08 - vp.eye[a]) / d[a];
+        const v = (k[a + 3] + 0.08 - vp.eye[a]) / d[a];
+        a0 = Math.max(a0, Math.min(u, v));
+        a1 = Math.min(a1, Math.max(u, v));
+      }
+      return a0 < a1;
+    });
+    for (let i = 0; i < 400; i++) {
+      const [x, y, z] = cell;
+      if (x >= 0 && y >= 0 && z >= 0 && x < n && y < h && z < n) {
+        if (grid[x + z * n + y * n * n]) return { cell: [x, y, z], face };
+        if (touches(x, y, z)) return { cell: [x, y, z], face, small: true };
+      }
+      const a = next[0] < next[1] && next[0] < next[2] ? 0 : next[1] < next[2] ? 1 : 2;
+      if (t0 + next[a] > t1) return null;
+      cell[a] += step[a];
+      next[a] += inv[a];
+      face = [0, 0, 0];
+      face[a] = -step[a];
+    }
+    return null;
   }
 
   setPhase(phase) {
@@ -605,19 +754,19 @@ export class Engine {
 
   camera() {
     const k = this.blend;
-    const { spawn, low, high } = this.baked;
+    const { spawn, low, high, n, size } = this.baked;
     const aspect = this.canvas.width / this.canvas.height;
     const span = 2 * Math.tan(FOV / 2);
     const pitchA = 0.46;
     // Quanta scena serve in altezza e in larghezza, e da quale distanza ci sta.
-    const tall = (high - low) * Math.cos(pitchA) + 11 * Math.sin(pitchA);
+    const tall = (high - low) * Math.cos(pitchA) + (n - 6) * Math.sin(pitchA);
     const [ax, ay, aw, ah] = this.frame.island;
     const [bx, by, , bh] = this.frame.player;
-    const distA = Math.max(tall / ah, (18.4 / aw) / aspect) / span;
-    const distB = (2.15 * PLAYER_SCALE) / bh / span;
+    const distA = Math.max(tall / ah, ((n + 1.4) / aw) / aspect) / span / this.zoom;
+    const distB = (2.15 * size) / bh / span;
     const dist = Math.exp(lerp(Math.log(distA), Math.log(distB), k));
-    const a = [8.5, (low + high) / 2 - 0.3, 8.5];
-    const b = [spawn[0], spawn[1] + 1.02 * PLAYER_SCALE, spawn[2]];
+    const a = [n / 2 + this.pan[0], (low + high) / 2 - 0.3 + this.pan[1], n / 2 + this.pan[2]];
+    const b = [spawn[0], spawn[1] + 1.02 * size, spawn[2]];
     // Avvicinandosi conta di più il personaggio: così lo zoom punta dritto su di lui.
     const kt = 1 - Math.pow(1 - k, 1.6);
     const target = [0, 1, 2].map((i) => lerp(a[i], b[i], kt));
@@ -632,7 +781,7 @@ export class Engine {
     const { gl, baked: b, canvas } = this;
     if (!b || gl.isContextLost()) return;
     const L = LIGHTING[this.phase];
-    const bob = this.still ? 0 : Math.sin(time * 0.0009) * 0.16;
+    const bob = this.still || this.calm ? 0 : Math.sin(time * 0.0009) * 0.16;
     const vp = this.camera();
 
     gl.viewport(0, 0, canvas.width, canvas.height);
@@ -649,6 +798,7 @@ export class Engine {
     gl.uniform1f(w.u.uGlow, L.glow);
     gl.uniform1f(w.u.uFlow, (time * 0.003) % 8);
     gl.uniform1f(w.u.uAlpha, 1);
+    gl.uniform1f(w.u.uGlass, 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texAlbedo);
     gl.activeTexture(gl.TEXTURE1);
@@ -670,6 +820,7 @@ export class Engine {
         slim: this.slim,
         hop: this.hop || 0,
         wave: this.wave || 0,
+        scale: b.size,
       });
       this.guests.slice(0, b.spots.length).forEach((g, i) => {
         if (!g.tex) {
@@ -688,23 +839,31 @@ export class Engine {
           slim: g.slim,
           hop: age < 520 ? Math.sin((age / 520) * Math.PI) * 0.9 : this.hop || 0,
           wave: age < 2600 ? 1 : 0,
+          scale: b.size,
         });
       });
       gl.enable(gl.CULL_FACE);
     }
 
+    if (this.mark) this.#drawMark(vp);
     if (this.beam > 0.01) this.#drawBeam(vp, time);
 
-    // Acqua e lava, trasparenti
-    if (b.fluidCount) {
+    // Acqua, lava e vetri, trasparenti
+    if (b.fluidCount || b.paneCount) {
       gl.useProgram(w.p);
-      gl.uniform1f(w.u.uAlpha, 0.8);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.texAlbedo);
       gl.bindVertexArray(this.vao);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.drawElements(gl.TRIANGLES, b.fluidCount, gl.UNSIGNED_INT, b.solidCount * 4);
+      gl.uniform1f(w.u.uAlpha, 0.8);
+      gl.drawElements(gl.TRIANGLES, b.fluidCount, gl.UNSIGNED_INT, (b.solidCount + b.paneCount) * 4);
+      gl.uniform1f(w.u.uAlpha, 0.16);
+      gl.uniform1f(w.u.uFlow, 0);
+      gl.uniform1f(w.u.uGlass, 1);
+      gl.depthMask(false);
+      gl.drawElements(gl.TRIANGLES, b.paneCount, gl.UNSIGNED_INT, b.solidCount * 4);
+      gl.depthMask(true);
       gl.disable(gl.BLEND);
     }
     gl.bindVertexArray(null);
@@ -731,6 +890,48 @@ export class Engine {
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.DYNAMIC_DRAW);
     gl.drawArrays(gl.TRIANGLES, 0, mesh.length / 11);
+  }
+
+  /** Il contorno della cella su cui si sta per costruire. */
+  #drawMark(vp) {
+    const { gl, figure: f } = this;
+    const { cell, colour = [1, 1, 1] } = this.mark;
+    const t = 0.035;
+    const out = [];
+    const bar = (lo, hi) => {
+      for (const { n, o, u, v } of FACES) {
+        const c = [0, 1, 2].map((a) => lo[a] + o[a] * (hi[a] - lo[a]));
+        const eu = u.map((k, a) => k * (hi[a] - lo[a]));
+        const ev = v.map((k, a) => k * (hi[a] - lo[a]));
+        for (const [i, j] of [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]) out.push(...c.map((k, a) => k + eu[a] * i + ev[a] * j), ...n, -1, -1, ...colour);
+      }
+    };
+    // I dodici spigoli di un cubo.
+    for (let a = 0; a < 3; a++) {
+      for (const i of [0, 1]) {
+        for (const j of [0, 1]) {
+          const lo = [...cell];
+          const hi = [...cell];
+          const [p, q] = [0, 1, 2].filter((k) => k !== a);
+          lo[a] -= t;
+          hi[a] += 1 + t;
+          lo[p] += i - t;
+          hi[p] += i + t;
+          lo[q] += j - t;
+          hi[q] += j + t;
+          bar(lo, hi);
+        }
+      }
+    }
+    gl.useProgram(f.p);
+    gl.uniformMatrix4fv(f.u.uVP, false, vp);
+    gl.uniform3fv(f.u.uSky, [1.1, 1.1, 1.1]);
+    gl.uniform3fv(f.u.uSun, [0, 0, 0]);
+    gl.uniform3fv(f.u.uLamp, [0, 0, 0]);
+    gl.bindVertexArray(this.figVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.figVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(out), gl.DYNAMIC_DRAW);
+    gl.drawArrays(gl.TRIANGLES, 0, out.length / 11);
   }
 
   #drawBeam(vp, time) {

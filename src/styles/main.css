@@ -171,7 +171,8 @@ input[type='range']::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 .hero > * { pointer-events: auto; }
 .isle { font-size: clamp(96px, 13vw, 176px); line-height: 0.76; overflow-wrap: anywhere; margin-left: -5px; padding-bottom: 0.08em; }
 .isle.long { font-size: clamp(64px, 8vw, 104px); line-height: 0.78; }
-.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 18px; font-size: 18px; font-weight: 500; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-top: 18px; font-size: 18px; font-weight: 500; }
+.meta .btn.quiet { padding: 0 7px; gap: 8px; }
 .actions { display: flex; flex-wrap: wrap; align-items: stretch; gap: 16px; margin-top: clamp(20px, 4.5vh, 40px); }
 .actions .btn { min-height: 64px; margin-bottom: 8px; background: var(--panel); box-shadow: 0 6px 0 var(--edge); }
 .actions .btn:active { transform: translateY(4px); box-shadow: 0 2px 0 var(--edge); }
@@ -481,3 +482,38 @@ textarea::placeholder { color: var(--ink-2); }
 .feedback > :first-child { justify-self: start; width: max-content; }
 .report-box { display: grid; gap: 12px; padding: 14px 16px; background: var(--panel-2); border-radius: 4px; corner-shape: notch; }
 .report-box p { margin: 2px 0 0; font-size: 14px; }
+
+/* ---------- Costruire sull'isola ---------- */
+
+.building #world { cursor: crosshair; }
+.building #world:active { cursor: grabbing; }
+.building #tags { display: none; }
+.blocks { display: grid; gap: 18px; }
+.blocks h3 { margin-bottom: 8px; font: 600 14px/1.2 var(--text); color: var(--ink-2); }
+.blocks .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(46px, 1fr)); gap: 6px; }
+.blocks .ready { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.block { display: grid; place-items: center; height: 46px; background: var(--panel-2); border-radius: 4px; corner-shape: notch; }
+.block img { width: 34px; height: 34px; }
+.block:hover { background: var(--panel-3); }
+.block[aria-pressed='true'], .block[aria-pressed='true']:hover { background: var(--go); color: var(--go-ink); }
+.block.wide { height: 66px; grid-template-columns: auto auto; justify-content: center; align-content: center; column-gap: 0; font-size: 13px; font-weight: 500; }
+.block.wide img { width: 30px; height: 30px; }
+.block.wide img + img { margin-left: -10px; }
+.block.wide span { grid-column: 1 / -1; }
+
+/* ---------- La mappa e le copie dei mondi ---------- */
+
+.view.wide { max-width: none; }
+.map-box { position: relative; flex: 1; margin-bottom: 30px; overflow: hidden; background: var(--panel-2); border-radius: 4px; corner-shape: notch; box-shadow: 0 6px 0 var(--edge); }
+.map { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.map:active { cursor: grabbing; }
+.where { position: absolute; right: 14px; bottom: 14px; padding: 6px 12px; font-weight: 600; font-variant-numeric: tabular-nums; background: var(--panel); border-radius: 4px; corner-shape: notch; }
+.where:empty { display: none; }
+.map-wait { position: absolute; left: 20px; top: 18px; padding: 8px 14px; font-weight: 500; background: var(--panel); border-radius: 4px; corner-shape: notch; }
+.copies { display: grid; max-height: 46vh; overflow-y: auto; }
+.copy { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 4px 11px 0; }
+.copy + .copy { border-top: 2px solid var(--line); }
+.copy > div { display: grid; }
+.copy b { font-weight: 600; }
+.copy small { font-size: 14px; color: var(--ink-2); }
+.world .row { flex-wrap: wrap; }

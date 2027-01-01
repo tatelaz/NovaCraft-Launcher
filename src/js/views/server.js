@@ -2,9 +2,9 @@
 
 import { invoke } from '../api.js';
 import { scene, thumbInto } from '../scene.js';
-import { activeServer, askInvite, closeOldDoors, hasAddons, hasPlugins, hidePeople, isLive, selectServer, servers, showPeople, softwareName, startServer, stopServer } from '../server.js';
+import { activeServer, askInvite, closeOldDoors, hasAddons, hasPlugins, hidePeople, isLive, joinRelay, passServer, relayOf, selectServer, servers, showPeople, softwareName, startServer, stopServer } from '../server.js';
 import { emit, on, reloadStore, state } from '../state.js';
-import { button, bytes, duration, failed, fill, h, ico, toast } from '../ui/dom.js';
+import { ago, button, bytes, duration, failed, fill, h, ico, toast } from '../ui/dom.js';
 import { openFriends } from './friends.js';
 import { editServer, newServer } from './serverform.js';
 import { sheetOpen } from './sheet.js';
@@ -55,6 +55,13 @@ export function serverHome(page) {
       const other = servers.list.find((x) => x.id === l.id);
       return [h('button.play', { type: 'button', disabled: true }, ico('play', 3), h('span', 'Accendi')), h('p.what', `È già acceso ${other?.name || 'un altro server'}: uno alla volta, così il gioco resta fluido.`)];
     }
+    const relay = relayOf(s);
+    if (l.passing && isLive(s)) {
+      return [h('div.playing.wait', h('strong', `Va da ${l.passing}`), h('span', l.status === 'on' ? 'Gli passo il mondo, si gioca ancora' : 'Un attimo e riprende da lui'))];
+    }
+    if (relay?.status === 'live' && !isLive(s)) {
+      return [h('button.play', { type: 'button', onclick: () => joinRelay(s) }, ico('play', 3), h('span', 'Entra')), h('p.what', `Adesso lo tiene acceso ${relay.who}.`)];
+    }
     switch (l.status) {
       case 'preparing': {
         const bar = h('div.fill');
@@ -67,12 +74,13 @@ export function serverHome(page) {
       case 'starting':
         return [h('div.playing.wait', h('strong', 'Si accende…'), h('span', 'Prepara il mondo')), button('Console', { icon: 'terminal', onclick: () => emit('go', 'server-console') })];
       case 'stopping':
-        return [h('div.playing.wait', h('strong', 'Si spegne…'), h('span', 'Salva il mondo'))];
+        return [h('div.playing.wait', h('strong', 'Si spegne…'), h('span', relay ? 'Salva il mondo e lo passa agli amici' : 'Salva il mondo'))];
       case 'on': {
         const inside = l.players.includes(state.settings.username) || state.game.status !== 'idle';
         return [
           inside ? h('div.playing', h('strong', state.game.status === 'preparing' ? 'Preparo il gioco' : 'Sei dentro'), h('span', state.game.status === 'preparing' ? 'Un attimo solo' : 'Buon divertimento')) : h('button.play', { type: 'button', onclick: () => enter(s) }, ico('play', 3), h('span', 'Entra')),
           button('Spegni', { icon: 'stop', onclick: stopServer }),
+          relay?.near.length > 0 && button(`Passa a ${relay.near[0].name}`, { icon: 'right', title: relay.near[0].synced ? 'Ha già il mondo aggiornato' : 'Sta ancora ricevendo il mondo', onclick: () => passServer(s, relay.near[0]) }),
         ];
       }
       default:
@@ -82,6 +90,14 @@ export function serverHome(page) {
 
   function note(s) {
     const l = servers.live;
+    const relay = relayOf(s);
+    if (relay?.status === 'pulling') return h('p.what', `Arriva il mondo aggiornato: ${bytes(relay.done)} di ${bytes(relay.total)}.`);
+    if (relay && !isLive(s) && relay.status !== 'live') {
+      const friends = s.relay.keepers.filter((k) => k.key !== servers.me).map((k) => k.name);
+      const fresh = s.relay.fresh ? `La tua copia è di ${ago(s.relay.fresh)}. ` : '';
+      return h('p.what', `${fresh}Lo può accendere anche ${new Intl.ListFormat('it', { type: 'disjunction' }).format(friends)}, con lo stesso link.`);
+    }
+    if (relay && l.status === 'on' && relay.near.length > 1) return h('p.what', { }, 'Possono prenderlo: ', ...relay.near.map((k, i) => [i ? ', ' : '', h('button.link', { type: 'button', onclick: () => passServer(s, k) }, k.name)]).flat());
     if (!isLive(s)) return s.lastOn ? null : h('p.what', 'La prima volta scarico tutto io: ci vuole circa un minuto.');
     if (l.status !== 'on') return null;
     if (Date.now() - l.lag < 60000) return h('p.what', 'Sta rallentando. Se continua, prova il preset “PC leggero”.');
@@ -144,7 +160,8 @@ export function serverHome(page) {
     fill(dock,
       servers.list.map((s) => {
         const n = servers.live.players.length;
-        const text = isLive(s) && servers.live.status === 'on' ? (n ? `acceso, ${n} dentro` : 'acceso') : isLive(s) ? 'un attimo…' : 'spento';
+        const away = relayOf(s);
+        const text = away?.status === 'live' && !isLive(s) ? `acceso da ${away.who}` : isLive(s) && servers.live.status === 'on' ? (n ? `acceso, ${n} dentro` : 'acceso') : isLive(s) ? 'un attimo…' : 'spento';
         return h('button.isle-card', { type: 'button', 'aria-pressed': String(s.id === current()?.id), onclick: () => selectServer(s.id).catch(failed('Server non selezionato')) },
           thumbInto(h('img', { alt: '', width: 124, height: 104 }), s.biome, s.seed), h('b', s.name), h('small', text));
       }),
@@ -167,7 +184,7 @@ export function serverHome(page) {
     on('live', () => {
       // Si ridisegna tutto solo se è cambiato qualcosa che si vede qui.
       const l = servers.live;
-      const now = JSON.stringify([l.status, l.id, l.link, l.pregen, l.lag > Date.now() - 60000, l.players]);
+      const now = JSON.stringify([l.status, l.id, l.link, l.pregen, l.lag > Date.now() - 60000, l.players, l.passing, servers.relays]);
       closeOldDoors();
       if (now === key) return;
       key = now;

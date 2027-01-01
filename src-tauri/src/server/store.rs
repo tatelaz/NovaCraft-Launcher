@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 use super::names::{self, Claim};
+use super::relay::Relay;
 use crate::minecraft::downloader::write_atomic;
 use crate::minecraft::loader::Loader;
 use crate::store::{clean_username, now_ms, BIOMES};
@@ -177,6 +178,8 @@ pub struct Server {
     pub last_backup: Option<u64>,
     /// Il terreno intorno alla partenza è già pronto.
     pub pregenerated: bool,
+    /// Se può passare di mano: la sua chiave e a chi è affidato.
+    pub relay: Option<Relay>,
 }
 
 impl Default for Server {
@@ -203,6 +206,7 @@ impl Default for Server {
             last_on: None,
             last_backup: None,
             pregenerated: false,
+            relay: None,
         }
     }
 }
@@ -320,6 +324,7 @@ impl ServerStore {
             last_on: None,
             last_backup: None,
             pregenerated: false,
+            relay: None,
             ..draft
         };
         server.sanitize();
